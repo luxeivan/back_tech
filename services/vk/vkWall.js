@@ -20,6 +20,9 @@ function getVkConfig() {
 }
 
 function isVkPressEnabled() {
+  // TN_SEND_VK=false — глобальный выключатель ВК (см. services/tnSendFlags.js)
+  const master = String(process.env.TN_SEND_VK ?? "true").toLowerCase();
+  if (["0", "false", "no", "off"].includes(master)) return false;
   return String(process.env.VK_PRESS_ENABLED_LOCAL || "").toLowerCase() === "true";
 }
 

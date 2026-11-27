@@ -11,6 +11,7 @@ const { getJwt } = require("../modus/strapi");
 const { publishPressGroupPost } = require("./pressPublisher");
 const { normalizeDistrictKey, fmtHm, cleanAddressList } = require("./pressTextTemplate");
 const { notifyDistrict } = require("./pressNotifier");
+const { tnSend } = require("../tnSendFlags");
 
 const RUN_AT_H_MSK = 7; // 07:30 МСК; в коде ниже сдвиг на +3h в UTC-поля,
 const RUN_AT_M_MSK = 30; // вычитание 3h возвращает реальный момент
@@ -168,6 +169,13 @@ async function runPressPlannedOnce({ reason = "manual", dryRun = false, onlyDist
       continue;
     }
 
+    if (!tnSend("MAX_PRESS")) {
+      skipped += 1;
+      console.log(`[press-planned] пропуск ${g.district}: TN_SEND_MAX_PRESS=false`);
+      notes.push(`skip: ${g.district} — TN_SEND_MAX_PRESS=false`);
+      continue;
+    }
+
     try {
       const result = await publishPressGroupPost({
         jwt,
@@ -183,7 +191,9 @@ async function runPressPlannedOnce({ reason = "manual", dryRun = false, onlyDist
         notes.push(`ok: ${label}`);
         // Оповещение подписчиков округа (notifyDistrict своих ошибок не отдаёт):
         // entries/additional — та же группировка и доп-пост, что у канала.
-        notifyDistrict(g.district, "planned", { entries, additional }).catch(() => {});
+        if (tnSend("PRESS_BOT")) {
+          notifyDistrict(g.district, "planned", { entries, additional }).catch(() => {});
+        }
       } else {
         failed += 1;
         console.warn(`[press-planned] ✗ ${label}: ${result.message}`);
