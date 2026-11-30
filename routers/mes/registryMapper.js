@@ -138,7 +138,7 @@ function buildEmergencyRegistryItem(raw = {}, idx = 1, { code, statusName } = {}
     fiasList: parseFiasAll(raw.FIAS_LIST),
     dateOff,
     dateRest,
-    reason: clean(raw.BRIGADE_ACTION),
+    reason: clean(raw.REASON_OPER),
   });
 }
 
@@ -156,6 +156,7 @@ function mesPayloadToRaw(p = {}) {
       p.F81_070_RESTOR_SUPPLAYDATETIME || p.date_on_plan || null,
     F81_290_RECOVERYDATETIME: p.F81_290_RECOVERYDATETIME || p.date_on_fact || null,
     BRIGADE_ACTION: p.BRIGADE_ACTION || p.team_action || null,
+    REASON_OPER: p.REASON_OPER || null,
     STATUS_NAME: p.STATUS_NAME || p.condition || null,
   };
 }
@@ -180,6 +181,7 @@ function tnToRaw(tn) {
       obj.recoveryDateTime ||
       null,
     BRIGADE_ACTION: raw.BRIGADE_ACTION || null,
+    REASON_OPER: raw.REASON_OPER || null,
     STATUS_NAME: obj.STATUS_NAME || raw.STATUS_NAME || null,
   };
 }
