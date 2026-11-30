@@ -19,10 +19,15 @@ function getVkConfig() {
   };
 }
 
-function isVkPressEnabled() {
-  // TN_SEND_VK=false — глобальный выключатель ВК (см. services/tnSendFlags.js)
-  const master = String(process.env.TN_SEND_VK ?? "true").toLowerCase();
-  if (["0", "false", "no", "off"].includes(master)) return false;
+function isVkPressEnabled(phase = "POST") {
+  // TN_POST_VK / TN_PUT_VK — гейты рассылки (services/tnSendFlags.js)
+  const p = String(phase).toUpperCase() === "PUT" ? "PUT" : "POST";
+  const v = process.env[`TN_${p}_VK`];
+  if (v !== undefined && v !== null && String(v).trim() !== "") {
+    if (!["1", "true", "yes", "on"].includes(String(v).trim().toLowerCase())) {
+      return false;
+    }
+  }
   return String(process.env.VK_PRESS_ENABLED_LOCAL || "").toLowerCase() === "true";
 }
 

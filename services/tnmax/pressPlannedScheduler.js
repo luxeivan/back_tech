@@ -169,10 +169,10 @@ async function runPressPlannedOnce({ reason = "manual", dryRun = false, onlyDist
       continue;
     }
 
-    if (!tnSend("MAX_PRESS")) {
+    if (!tnSend("POST", "MAX_PRESS")) {
       skipped += 1;
-      console.log(`[press-planned] пропуск ${g.district}: TN_SEND_MAX_PRESS=false`);
-      notes.push(`skip: ${g.district} — TN_SEND_MAX_PRESS=false`);
+      console.log(`[press-planned] пропуск ${g.district}: TN_POST_MAX_PRESS=false`);
+      notes.push(`skip: ${g.district} — TN_POST_MAX_PRESS=false`);
       continue;
     }
 
@@ -191,7 +191,7 @@ async function runPressPlannedOnce({ reason = "manual", dryRun = false, onlyDist
         notes.push(`ok: ${label}`);
         // Оповещение подписчиков округа (notifyDistrict своих ошибок не отдаёт):
         // entries/additional — та же группировка и доп-пост, что у канала.
-        if (tnSend("PRESS_BOT")) {
+        if (tnSend("POST", "BOT")) {
           notifyDistrict(g.district, "planned", { entries, additional }).catch(() => {});
         }
       } else {

@@ -869,8 +869,8 @@ router.put("/", async (req, res) => {
         // Этап 5.5 — Удаление ошибочной ТН из MAX (номер=-1 → пост гасим: канал ОО + группа И + press)
         if (Number(mapped.number) === -1) {
           const st55 = islg.start(5.5, "Удаление ошибочной ТН из MAX (номер=-1)");
-          if (!tnSend("MAX") && !tnSend("MAX_PRESS")) {
-            islg.skip(st55, "TN_SEND_MAX/MAX_PRESS=false");
+          if (!tnSend("PUT", "MAX_OO") && !tnSend("PUT", "MAX_I") && !tnSend("PUT", "MAX_PRESS")) {
+            islg.skip(st55, "TN_PUT_MAX_OO/I/MAX_PRESS=false");
           } else {
           const storedMid =
             found?.mid_MAX_operativnayObstanovka ||
@@ -881,15 +881,15 @@ router.put("/", async (req, res) => {
           const storedPressMid =
             found?.mid_MAX_press || currentAttrs?.mid_MAX_press || null;
           if (
-            !(tnSend("MAX") && (storedMid || storedIncidentMid)) &&
-            !(tnSend("MAX_PRESS") && storedPressMid)
+            !((tnSend("PUT", "MAX_OO") && storedMid) || (tnSend("PUT", "MAX_I") && storedIncidentMid)) &&
+            !(tnSend("PUT", "MAX_PRESS") && storedPressMid)
           ) {
             islg.skip(st55, "mid не сохранён / флаги выключены — пост в MAX не отправлялся");
           } else {
             const notes = [];
             let hadError = false;
             // Канал ОО — основной: его ошибка валит этап
-            if (storedMid && tnSend("MAX")) {
+            if (storedMid && tnSend("PUT", "MAX_OO")) {
               try {
                 // mid-поле: один mid или несколько через запятую (текст + 2 PDF)
                 const { deleted, failed } = await deleteStoredMids(storedMid);
@@ -921,7 +921,7 @@ router.put("/", async (req, res) => {
               }
             }
             // Группа И — зеркало: ошибка НЕ валит этап
-            if (storedIncidentMid && tnSend("MAX")) {
+            if (storedIncidentMid && tnSend("PUT", "MAX_I")) {
               try {
                 const { deleted, failed } = await deleteStoredMids(storedIncidentMid, "i");
                 const remaining = failed.map((f) => f.mid).join(",") || null;
@@ -950,7 +950,7 @@ router.put("/", async (req, res) => {
               }
             }
             // Канал press — публичный: ошибка валит этап (как ОО)
-            if (storedPressMid && tnSend("MAX_PRESS")) {
+            if (storedPressMid && tnSend("PUT", "MAX_PRESS")) {
               try {
                 const pr = await deletePressPost({
                   jwt,
@@ -1130,9 +1130,9 @@ router.put("/", async (req, res) => {
               islg.skip(st85, gate.reason);
             }
             // иначе тихо — этап не логируем, чтобы не засорять журнал плановых/прочих PUT
-          } else if (!tnSend("MAX")) {
+          } else if (!tnSend("PUT", "MAX_OO") && !tnSend("PUT", "MAX_I")) {
             const st85 = islg.start(8.5, "Пост-закрытие в MAX (Доп. информация)");
-            islg.skip(st85, "TN_SEND_MAX=false");
+            islg.skip(st85, "TN_PUT_MAX_OO/I=false");
           } else {
             const st85 = islg.start(8.5, "Пост-закрытие в MAX (Доп. информация)");
             const firstDescription =
@@ -1177,8 +1177,8 @@ router.put("/", async (req, res) => {
           // Тихо, если гасить нечего и статус не менялся — не засоряем журнал
           if (pressFinal && (storedPressMid || statusChanged)) {
             const st86 = islg.start(8.6, "Гашение поста press (внеплановая не открыта)");
-            if (!tnSend("MAX_PRESS")) {
-              islg.skip(st86, "TN_SEND_MAX_PRESS=false");
+            if (!tnSend("PUT", "MAX_PRESS")) {
+              islg.skip(st86, "TN_PUT_MAX_PRESS=false");
             } else if (!storedPressMid) {
               islg.skip(st86, "mid не сохранён — пост в press не отправлялся");
             } else {
@@ -1207,8 +1207,8 @@ router.put("/", async (req, res) => {
           const botFinal = nextBaseType === 0 && isFinalStatus(nextStatus);
           if (botFinal && storedBotMid) {
             const st87 = islg.start(8.7, "Гашение оповещений бота press (ЛС)");
-            if (!tnSend("PRESS_BOT")) {
-              islg.skip(st87, "TN_SEND_PRESS_BOT=false");
+            if (!tnSend("PUT", "BOT")) {
+              islg.skip(st87, "TN_PUT_BOT=false");
             } else {
             try {
               const { deleted, failed } = await deleteStoredMids(storedBotMid, "press");
@@ -1248,9 +1248,9 @@ router.put("/", async (req, res) => {
 
         if (needEdds) {
           // Этап 9 — Отправка в ЕДДС (авария, BASE_TYPE=0)
-          if (!tnSend("EDDS")) {
+          if (!tnSend("PUT", "EDDS")) {
             const st9skip = islg.start(9, "Отправка в ЕДДС v1 (авария, через /services/edds)");
-            islg.skip(st9skip, "TN_SEND_EDDS=false");
+            islg.skip(st9skip, "TN_PUT_EDDS=false");
           } else {
           const st9 = islg.start(9, "Отправка в ЕДДС v1 (авария, через /services/edds)");
           let strapiTn = null;
@@ -1394,9 +1394,9 @@ router.put("/", async (req, res) => {
 
         if ((needEddsPlanned || needEddsRestore) && !needEddsDelete) {
           // Этап 10 — Отправка плановой в ЕДДС
-          if (!tnSend("EDDS")) {
+          if (!tnSend("PUT", "EDDS")) {
             const st10skip = islg.start(10, `Отправка плановой в ЕДДС (${PLANNED_EDDS_TRANSPORT})`);
-            islg.skip(st10skip, "TN_SEND_EDDS=false");
+            islg.skip(st10skip, "TN_PUT_EDDS=false");
           } else {
           const st10 = islg.start(10, `Отправка плановой в ЕДДС (${PLANNED_EDDS_TRANSPORT})`);
           const usePut = !!existingEdsRequestId;
@@ -1540,9 +1540,9 @@ router.put("/", async (req, res) => {
 
         if (needEddsDelete) {
           // Этап 11 — Удаление в ЕДДС (DELETE)
-          if (!tnSend("EDDS")) {
+          if (!tnSend("PUT", "EDDS")) {
             const st11skip = islg.start(11, `Удаление в ЕДДС (${PLANNED_EDDS_TRANSPORT} DELETE)`);
-            islg.skip(st11skip, "TN_SEND_EDDS=false");
+            islg.skip(st11skip, "TN_PUT_EDDS=false");
           } else {
           const st11 = islg.start(11, `Удаление в ЕДДС (${PLANNED_EDDS_TRANSPORT} DELETE)`);
           const mergedForDelete = { ...mapped, data: mergedRaw };
@@ -1909,8 +1909,8 @@ router.post("/", async (req, res) => {
           const isEmergency = Number(item?.BASE_TYPE ?? item?.data?.BASE_TYPE) === 0;
           if (isEmergency) {
             const st5a = islg.start(5.5, "Автоотправка в ЕДДС v1 (авария, флаг tn-avtootpravkas)");
-            if (!tnSend("EDDS")) {
-              islg.skip(st5a, "TN_SEND_EDDS=false");
+            if (!tnSend("POST", "EDDS")) {
+              islg.skip(st5a, "TN_POST_EDDS=false");
             } else {
             try {
               const { enabled: autoSendOn } = await getAutoSendState(jwt);
@@ -2015,8 +2015,8 @@ router.post("/", async (req, res) => {
               }
             } else {
               const pressRaw = { ...(item?.data || {}), ...item };
-              if (!tnSend("MAX_PRESS")) {
-                islg.skip(st9, "TN_SEND_MAX_PRESS=false");
+              if (!tnSend("POST", "MAX_PRESS")) {
+                islg.skip(st9, "TN_POST_MAX_PRESS=false");
               } else {
               try {
                 const result = await publishPressPost({
@@ -2039,8 +2039,8 @@ router.post("/", async (req, res) => {
               )
                 .trim()
                 .toLowerCase();
-              if (!tnSend("PRESS_BOT")) {
-                console.log("[press-bot] оповещение пропущено: TN_SEND_PRESS_BOT=false");
+              if (!tnSend("POST", "BOT")) {
+                console.log("[press-bot] оповещение пропущено: TN_POST_BOT=false");
               } else if (isFinalStatus(notifyStatus)) {
                 console.log(
                   "[press-bot] оповещение пропущено: ТН пришла с финальным статусом"
@@ -2070,8 +2070,8 @@ router.post("/", async (req, res) => {
           // Этап 6 — Отправка плановой в ЕДДС
           if (item.BASE_TYPE === 1) {
             const st6 = islg.start(6, `Отправка плановой в ЕДДС (${PLANNED_EDDS_TRANSPORT})`);
-            if (!tnSend("EDDS")) {
-              islg.skip(st6, "TN_SEND_EDDS=false");
+            if (!tnSend("POST", "EDDS")) {
+              islg.skip(st6, "TN_POST_EDDS=false");
             } else {
             const plannedStatus = item.STATUS_NAME || payload.STATUS_NAME || payload?.data?.STATUS_NAME;
             const canSendPlanned =
@@ -2258,8 +2258,8 @@ router.post("/", async (req, res) => {
             const st8 = islg.start(8, "Автоотправка в MAX (текст + 2 PDF)");
             if (!guid) {
               islg.skip(st8, "GUID отсутствует");
-            } else if (!tnSend("MAX")) {
-              islg.skip(st8, "TN_SEND_MAX=false");
+            } else if (!tnSend("POST", "MAX_OO") && !tnSend("POST", "MAX_I")) {
+              islg.skip(st8, "TN_POST_MAX_OO/I=false");
             } else {
               // «Закрыли и забыли»: ТН пришла уже с финальным статусом —
               // фиксируем, чтобы повторные PUT/флапы не устроили второй пост-закрытие.

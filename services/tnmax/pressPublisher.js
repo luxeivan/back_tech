@@ -70,8 +70,8 @@ async function sendWithRetry(payload, label, sentMids) {
 // только лог + сноска в сообщении этапа. post_id → post_id_press_vk.
 // vkPhotoId — фото альбома сообщества из реестра (tn-okruga.vk_photo_id);
 // нет id → пост уходит текстом без картинки.
-async function mirrorPressToVk({ postText, vkPhotoId, label }) {
-  if (!isVkPressEnabled()) return { postId: null, note: "" };
+async function mirrorPressToVk({ postText, vkPhotoId, label, phase = "POST" }) {
+  if (!isVkPressEnabled(phase)) return { postId: null, note: "" };
   try {
     const r = await mirrorToWall({ html: postText, vkPhotoId });
     const photoNote = r.attachment ? "" : "; ВК без фото (нет vk_photo_id)";
@@ -317,7 +317,7 @@ async function publishPressPost({ jwt, guid, raw, urlStrapi, midDocId }) {
 async function deletePressPost({ jwt, urlStrapi, tnId, storedMid }) {
   if (!tnId && !storedMid) return { ok: false, message: "нет tnId и storedMid" };
 
-  const vkEnabled = isVkPressEnabled();
+  const vkEnabled = isVkPressEnabled("PUT");
   let mid = storedMid || null;
   let vkPostId = null;
   if (tnId && (!mid || vkEnabled)) {

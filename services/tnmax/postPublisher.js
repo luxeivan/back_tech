@@ -7,6 +7,7 @@ const { sendToChannel, uploadFile } = require("./tnMaxChannel");
 const { generateTablesPdfs } = require("./pdf");
 const { buildMaxPostText, buildClosePostText, boldifyForMax, skipIncidentFirstPost } = require("./postTextTemplate");
 const { splitPressText } = require("./pressTextTemplate");
+const { tnSend } = require("../tnSendFlags");
 
 const SEND_PAUSE_MS = 600; // лимит MAX: 2 сообщ/сек
 const RETRY_PAUSE_MS = 1200;
@@ -120,6 +121,11 @@ async function sendWithRetry(payload, label, sentMids, sentUrls, target) {
 // Публикация поста. Возвращает результат для stage-логера Этапа 8:
 // { ok, message } — ok=false → islg.fail, ok=true → islg.success.
 async function publishTnPost({ jwt, guid, raw, midDocId, urlStrapi }) {
+  const sendOo = tnSend("POST", "MAX_OO");
+  const sendI = tnSend("POST", "MAX_I");
+  if (!sendOo && !sendI) {
+    return { ok: true, message: "пропущено: TN_POST_MAX_OO/I=false" };
+  }
   let postText = guid;
   // sequenceNumber нужен и ветке группы И ниже — вне try-блока (иначе ReferenceError).
   let sequenceNumber = null;
@@ -204,6 +210,9 @@ async function publishTnPost({ jwt, guid, raw, midDocId, urlStrapi }) {
   try {
     // 1) Текст (рич-шаблон, fallback guid) — жирные лейблы через HTML.
     // Длинный текст (адреса) режем чанками как в press: лимит MAX 4000.
+    if (!sendOo) {
+      console.log(`[tnmax] канал ОО пропущен (TN_POST_MAX_OO=false, guid=${guid})`);
+    } else {
     const htmlText = postText === guid ? guid : boldifyForMax(postText);
     const chunks = splitPressText(htmlText);
     for (let i = 0; i < chunks.length; i += 1) {
@@ -235,6 +244,7 @@ async function publishTnPost({ jwt, guid, raw, midDocId, urlStrapi }) {
       }
       if (i < pdfs.length - 1) await new Promise((r) => setTimeout(r, SEND_PAUSE_MS));
     }
+    } // /sendOo
 
     // ── Группа И: зеркало первого поста (только текст, без PDF) ──
     // Малая ТН (≤1000 чел., нет СЗО) без ПЭС — в группу И не шлём (юзер, 2026-10-19).
@@ -243,7 +253,9 @@ async function publishTnPost({ jwt, guid, raw, midDocId, urlStrapi }) {
     let firstIncidentMid = "";  // первый чанк — reply для поста-закрытия
     let incidentNote = "";
     let incidentText = "";
-    if (skipIncidentFirstPost(raw)) {
+    if (!sendI) {
+      incidentNote = "; группа И: пропущено (TN_POST_MAX_I=false)";
+    } else if (skipIncidentFirstPost(raw)) {
       incidentNote = "; группа И: пропущено (малая ТН без ПЭС — для инцидентов неактуально)";
     } else {
       try {
@@ -284,8 +296,8 @@ async function publishTnPost({ jwt, guid, raw, midDocId, urlStrapi }) {
     const url = sentUrls[0] || "-";
     const { midError, incidentMidError, textError, incidentTextError } = await savePostMeta({
       jwt, urlStrapi, midDocId,
-      mids: midField,
-      postText,
+      mids: sendOo ? midField : null,
+      postText: sendOo ? postText : null,
       incidentMids: incidentMid || null,
       incidentPostText: incidentMid ? incidentText : null,
     });
@@ -321,6 +333,7 @@ async function publishTnPost({ jwt, guid, raw, midDocId, urlStrapi }) {
           firstDescription: postText === guid ? null : postText,
           firstMid: sentMids[0] || null,
           firstIncidentMid: firstIncidentMid || null,
+          phase: "POST",
         });
         closeNote = closeResult.ok
           ? `; ТН пришла уже «${finalStatus}» — пост-закрытия отправлен`
@@ -368,7 +381,13 @@ async function publishTnPost({ jwt, guid, raw, midDocId, urlStrapi }) {
 // Ссылка на первый пост — через link {type: "reply", mid}; при 4xx/5xx от MAX
 // повторяем без link (доки не раскрывают схему NewMessageLink — эмпирика).
 // firstIncidentMid — mid первого поста в группе И (для reply там; из mid_MAX_incident).
-async function publishClosePost({ jwt, guid, raw, firstDescription, firstMid, firstIncidentMid }) {
+async function publishClosePost({ jwt, guid, raw, firstDescription, firstMid, firstIncidentMid, phase = "PUT" }) {
+  const p = phase === "POST" ? "POST" : "PUT";
+  const sendOo = tnSend(p, "MAX_OO");
+  const sendI = tnSend(p, "MAX_I");
+  if (!sendOo && !sendI) {
+    return { ok: true, message: `пропущено: TN_${p}_MAX_OO/I=false` };
+  }
   let postText;
   try {
     postText = buildClosePostText(raw, {
@@ -399,6 +418,12 @@ async function publishClosePost({ jwt, guid, raw, firstDescription, firstMid, fi
     console.warn(`[tnmax] PDF для закрытия не сформированы (guid=${guid}):`, te?.message);
   }
 
+  let mid = "-";
+  let url = "-";
+  if (!sendOo) {
+    tablesNote += " канал ОО пропущен (MAX_OO=false);";
+    console.log(`[tnmax] закрытие ОО пропущено (TN_${p}_MAX_OO=false, guid=${guid})`);
+  } else {
   const payload = { text: postText };
   if (firstMid) {
     payload.link = { type: "reply", mid: firstMid };
@@ -431,8 +456,8 @@ async function publishClosePost({ jwt, guid, raw, firstDescription, firstMid, fi
     }
   }
 
-  const mid = result?.message?.body?.mid || "-";
-  const url = result?.message?.url || "-";
+  mid = result?.message?.body?.mid || "-";
+  url = result?.message?.url || "-";
   console.log(`[tnmax] ✓ пост закрытия guid=${guid} mid=${mid} url=${url}`);
 
   // 2 PDF следом за текстом закрытия (только канал ОО; лимит — 1 file на сообщение)
@@ -452,12 +477,15 @@ async function publishClosePost({ jwt, guid, raw, firstDescription, firstMid, fi
     }
     if (i < pdfs.length - 1) await new Promise((r) => setTimeout(r, SEND_PAUSE_MS));
   }
+  } // /sendOo
 
   // ── Группа И: зеркало поста-закрытия (только текст) ──
   // Если первый пост в группу И не отправлялся (малая ТН без ПЭС / ошибка) —
   // закрытие тоже не шлём: reply не на что, контекста нет.
   let incidentNote = "";
-  if (!firstIncidentMid) {
+  if (!sendI) {
+    incidentNote = "; группа И: пропущено (MAX_I=false)";
+  } else if (!firstIncidentMid) {
     incidentNote = "; группа И: пропущено (первый пост в группу И не отправлялся)";
   } else {
     const incidentPayload = { text: postText };
