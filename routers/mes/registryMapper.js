@@ -1,6 +1,6 @@
 const { KD_ORG } = require("./config");
 const { nextSeq, peekSeq } = require("./sendCounter");
-const { clean, normalizeBaseType, splitFirst, toIsoT } = require("./utils");
+const { clean, normalizeBaseType, toIsoT } = require("./utils");
 
 function getBaseTypeFromPayload(p = {}) {
   return normalizeBaseType(p.base_type ?? p.BASE_TYPE);
@@ -41,102 +41,6 @@ function buildRegistryExternalId(externalId, { increment = true } = {}) {
   return `${safeBase}_${seq}`;
 }
 
-function mapNotification(tn) {
-  const raw = tn?.data?.data || {};
-  const status = clean(raw.STATUS_NAME || tn?.data?.STATUS_NAME) || "";
-  const s = status.toLowerCase();
-  if (s.includes("запитан") || s.includes("закрыт")) return "2";
-  if (getBaseTypeFromTn(tn) === 1) return "3";
-  return "1";
-}
-
-function firstFiasHouse(tn) {
-  const raw = tn?.data?.data || {};
-  return splitFirst(
-    raw.FIAS_LIST || tn?.data?.FIAS_LIST || tn?.data?.house_fias_list
-  );
-}
-
-function buildRegistryItemFromMesPayload(p, idx = 1) {
-  const fias = splitFirst(p.fias) || splitFirst(p.Guid2) || splitFirst(p.FIAS_LIST) || "";
-  const cond = (clean(p.condition) || "").toLowerCase();
-  const baseType = getBaseTypeFromPayload(p);
-  let kdNotif = "1";
-  if (cond.includes("запитан") || cond.includes("закрыт")) kdNotif = "2";
-  else if (baseType === 1) kdNotif = "3";
-
-  const item = {
-    id_regline_ext: String(p.id_regline_ext || idx),
-    kd_tp_client: 1,
-    KD_TP_NOTIFICATION: kdNotif,
-    KD_ORG,
-  };
-
-  if (fias !== "") item.GUID_FIAS_HOUSE = fias;
-
-  const dateOff = toIsoT(p.date_off);
-  const datePlan = toIsoT(p.date_on_plan);
-  const dateFact = toIsoT(p.date_on_fact);
-
-  if (dateOff) item.DT_OUTAGE_TIME_PLANNED = dateOff;
-  if (kdNotif === "2") {
-    if (dateFact) item.DT_RESTORATION_TIME_PLANNED = dateFact;
-    else if (datePlan) item.DT_RESTORATION_TIME_PLANNED = datePlan;
-  } else if (datePlan) {
-    item.DT_RESTORATION_TIME_PLANNED = datePlan;
-  }
-
-  const reason = clean(p.massage);
-  if (reason) item.NM_REASON = reason.toLowerCase();
-
-  return item;
-}
-
-function buildRegistryItem(tn, idx = 1) {
-  const raw = tn?.data?.data || {};
-  const obj = tn?.data || {};
-
-  const dateOff = toIsoT(raw.F81_060_EVENTDATETIME || obj.createDateTime);
-  const datePlan = toIsoT(
-    raw.REPAIRDATETIME || raw.F81_070_RESTOR_SUPPLAYDATETIME || obj.recoveryPlanDateTime
-  );
-  const dateFact = toIsoT(
-    raw.F81_290_RECOVERYDATETIME || obj.recoveryFactDateTime || obj.recoveryDateTime
-  );
-  const reason = (
-    clean(obj.description) ||
-    clean(raw.DESCRIPTION) ||
-    ""
-  ).toLowerCase();
-  const kdNotif = mapNotification(tn);
-
-  const item = {
-    id_regline_ext: String(obj.documentId || obj.id || idx),
-    kd_tp_client: 1,
-    KD_TP_NOTIFICATION: kdNotif,
-    KD_ORG,
-  };
-
-  const fias = firstFiasHouse(tn);
-  if (fias) item.GUID_FIAS_HOUSE = fias;
-
-  if (dateOff) item.DT_OUTAGE_TIME_PLANNED = dateOff;
-  if (kdNotif === "2") {
-    if (dateFact) item.DT_RESTORATION_TIME_PLANNED = dateFact;
-    else if (datePlan) item.DT_RESTORATION_TIME_PLANNED = datePlan;
-  } else if (datePlan) {
-    item.DT_RESTORATION_TIME_PLANNED = datePlan;
-  }
-  if (reason) item.NM_REASON = reason;
-
-  return item;
-}
-
-// ── Плановые отключения (ТЗ «Плановые отключения», ФТ-14/ФТ-15) ─────────────
-// Код уведомления определяется заполненностью поля МОДУСа:
-//   F81_290_RECOVERYDATETIME → 6 (отмена/окончание), STARTDATETIME → 4 (начало работ),
-//   F81_060_EVENTDATETIME → 3 (плановое отключение).
-
 function parseFiasAll(v) {
   const val = clean(v);
   if (!val) return [];
@@ -150,6 +54,31 @@ function parseFiasAll(v) {
   );
 }
 
+// ── Строки реестра СУВК (Мосэнергосбыт) ─────────────────────────────────────
+// Поля (СУВК v1.9 / ТЗ ФТ-14): id_regline_ext ← F81_010_NUMBER, kd_tp_client=1,
+// GUID_FIAS_HOUSE ← весь FIAS_LIST через "; ", KD_TP_NOTIFICATION (код),
+// DT_OUTAGE_TIME_PLANNED, DT_RESTORATION_TIME_PLANNED, NM_REASON ← BRIGADE_ACTION
+// (нижний регистр), KD_ORG=2.
+
+function composeMesRow({ code, idRegline, fiasList = [], dateOff, dateRest, reason }) {
+  const item = {
+    id_regline_ext: String(idRegline),
+    kd_tp_client: 1,
+  };
+  const fias = fiasList.join("; ");
+  if (fias) item.GUID_FIAS_HOUSE = fias;
+  item.KD_TP_NOTIFICATION = code;
+  if (dateOff) item.DT_OUTAGE_TIME_PLANNED = dateOff;
+  if (dateRest) item.DT_RESTORATION_TIME_PLANNED = dateRest;
+  if (reason) item.NM_REASON = String(reason).toLowerCase();
+  item.KD_ORG = KD_ORG;
+  return item;
+}
+
+// ── Плановые: код по заполненности поля МОДУСа (ТЗ ФТ-15) ───────────────────
+//   F81_290_RECOVERYDATETIME → 6 (отмена/окончание), STARTDATETIME → 4 (начало
+//   работ), F81_060_EVENTDATETIME → 3 (плановое отключение).
+
 function pickPlannedMesCode(raw = {}) {
   if (clean(raw.F81_290_RECOVERYDATETIME)) return "6";
   if (clean(raw.STARTDATETIME)) return "4";
@@ -161,7 +90,6 @@ function buildPlannedRegistryItem(raw = {}, idx = 1, { forceCode } = {}) {
   const code = forceCode || pickPlannedMesCode(raw);
   if (!code) return null;
 
-  const fias = parseFiasAll(raw.FIAS_LIST).join("; ");
   // ФТ-14: код 3 → F81_060_EVENTDATETIME, код 4 → STARTDATETIME;
   // для кода 6 источник не указан — берём плановое время отключения.
   const dateOff =
@@ -170,28 +98,112 @@ function buildPlannedRegistryItem(raw = {}, idx = 1, { forceCode } = {}) {
   const dateRest =
     code === "6"
       ? toIsoT(raw.F81_290_RECOVERYDATETIME) ||
+        toIsoT(raw.F81_070_RESTOR_SUPPLAYDATETIME) ||
+        toIsoT(raw.REPAIRDATETIME)
+      : toIsoT(raw.F81_070_RESTOR_SUPPLAYDATETIME) || toIsoT(raw.REPAIRDATETIME);
+
+  return composeMesRow({
+    code,
+    idRegline: clean(raw.F81_010_NUMBER) || idx,
+    fiasList: parseFiasAll(raw.FIAS_LIST),
+    dateOff,
+    dateRest,
+    reason: clean(raw.BRIGADE_ACTION),
+  });
+}
+
+// ── Аварийные: СУВК v1.9 — 1 «аварийное отключение», 2 «устранение аварии и
+// восстановление ЭЭ». Фактическое время отключения/восстановления по спеке
+// передаётся в тех же DT_*-полях.
+
+function pickEmergencyMesCode(statusName = "") {
+  const s = String(statusName || "").trim().toLowerCase();
+  return s.includes("запитан") || s.includes("закрыт") || s.includes("удал")
+    ? "2"
+    : "1";
+}
+
+function buildEmergencyRegistryItem(raw = {}, idx = 1, { code, statusName } = {}) {
+  const c = code || pickEmergencyMesCode(statusName ?? raw.STATUS_NAME);
+  const dateOff = toIsoT(raw.F81_060_EVENTDATETIME);
+  const dateRest =
+    c === "2"
+      ? toIsoT(raw.F81_290_RECOVERYDATETIME) ||
         toIsoT(raw.F81_070_RESTOR_SUPPLAYDATETIME)
       : toIsoT(raw.F81_070_RESTOR_SUPPLAYDATETIME);
 
-  const item = {
-    id_regline_ext: String(clean(raw.F81_010_NUMBER) || idx),
-    kd_tp_client: 1,
-  };
-  if (fias) item.GUID_FIAS_HOUSE = fias;
-  item.KD_TP_NOTIFICATION = code;
-  if (dateOff) item.DT_OUTAGE_TIME_PLANNED = dateOff;
-  if (dateRest) item.DT_RESTORATION_TIME_PLANNED = dateRest;
-  item.KD_ORG = KD_ORG;
+  return composeMesRow({
+    code: c,
+    idRegline: clean(raw.F81_010_NUMBER) || idx,
+    fiasList: parseFiasAll(raw.FIAS_LIST),
+    dateOff,
+    dateRest,
+    reason: clean(raw.BRIGADE_ACTION),
+  });
+}
 
-  return item;
+// ── Вход с фронта (модалка «Мосэнергосбыт»: date_off/…/team_action/Guid2) и
+// вход объектом ТН — приводим к raw-виду МОДУСа и делегируем билдерам выше.
+
+function mesPayloadToRaw(p = {}) {
+  return {
+    F81_010_NUMBER: p.F81_010_NUMBER ?? p.id_regline_ext ?? null,
+    VIOLATION_GUID_STR: p.VIOLATION_GUID_STR ?? p.external_id ?? null,
+    FIAS_LIST: p.FIAS_LIST || p.fias || p.Guid2 || p.GUID_FIAS_HOUSE || null,
+    F81_060_EVENTDATETIME: p.F81_060_EVENTDATETIME || p.date_off || null,
+    STARTDATETIME: p.STARTDATETIME || null,
+    F81_070_RESTOR_SUPPLAYDATETIME:
+      p.F81_070_RESTOR_SUPPLAYDATETIME || p.date_on_plan || null,
+    F81_290_RECOVERYDATETIME: p.F81_290_RECOVERYDATETIME || p.date_on_fact || null,
+    BRIGADE_ACTION: p.BRIGADE_ACTION || p.team_action || null,
+    STATUS_NAME: p.STATUS_NAME || p.condition || null,
+  };
+}
+
+function tnToRaw(tn) {
+  const raw = tn?.data?.data || {};
+  const obj = tn?.data || {};
+  return {
+    F81_010_NUMBER: raw.F81_010_NUMBER ?? obj.number ?? null,
+    VIOLATION_GUID_STR: raw.VIOLATION_GUID_STR ?? obj.guid ?? null,
+    FIAS_LIST: raw.FIAS_LIST || obj.FIAS_LIST || obj.house_fias_list || null,
+    F81_060_EVENTDATETIME: raw.F81_060_EVENTDATETIME || obj.createDateTime || null,
+    STARTDATETIME: raw.STARTDATETIME || null,
+    F81_070_RESTOR_SUPPLAYDATETIME:
+      raw.F81_070_RESTOR_SUPPLAYDATETIME ||
+      raw.REPAIRDATETIME ||
+      obj.recoveryPlanDateTime ||
+      null,
+    F81_290_RECOVERYDATETIME:
+      raw.F81_290_RECOVERYDATETIME ||
+      obj.recoveryFactDateTime ||
+      obj.recoveryDateTime ||
+      null,
+    BRIGADE_ACTION: raw.BRIGADE_ACTION || null,
+    STATUS_NAME: obj.STATUS_NAME || raw.STATUS_NAME || null,
+  };
+}
+
+function buildRegistryItemFromMesPayload(p, idx = 1) {
+  const raw = mesPayloadToRaw(p);
+  if (getBaseTypeFromPayload(p) === 1) return buildPlannedRegistryItem(raw, idx);
+  return buildEmergencyRegistryItem(raw, idx);
+}
+
+function buildRegistryItem(tn, idx = 1) {
+  const raw = tnToRaw(tn);
+  if (getBaseTypeFromTn(tn) === 1) return buildPlannedRegistryItem(raw, idx);
+  return buildEmergencyRegistryItem(raw, idx);
 }
 
 module.exports = {
+  buildEmergencyRegistryItem,
   buildPlannedRegistryItem,
   buildRegistryExternalId,
   buildRegistryItem,
   buildRegistryItemFromMesPayload,
   getExternalIdFromPayload,
   getExternalIdFromTn,
+  pickEmergencyMesCode,
   pickPlannedMesCode,
 };

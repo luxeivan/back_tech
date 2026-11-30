@@ -30,9 +30,11 @@ const { logAuditEvent } = require("../services/auditLogger");
 const { tnSend } = require("../services/tnSendFlags");
 const {
   pickPlannedMesCode,
+  resolveEmergencyMesCode,
   resolvePlannedMesCode,
+  sendEmergencyTnToMes,
   sendPlannedTnToMes,
-} = require("./mes/plannedSender");
+} = require("./mes/autoSender");
 require("dotenv").config();
 
 // ── Журнал отправок (zhurnal-otpravkis) ─────────────────────────────────────
@@ -1397,6 +1399,39 @@ router.put("/", async (req, res) => {
           } // TN_SEND_EDDS (Этап 9)
         }
 
+        // Этап 9.5 — Автоотправка в МосЭнергосбыт (авария, код 2, свитч tn-avtootpravkas)
+        if (nextBaseType === 0) {
+          const mesCode = resolveEmergencyMesCode({ statusChanged, nextStatus });
+          if (mesCode) {
+            const stMes = islg.start(9.5, "Автоотправка в МосЭнергосбыт (авария, свитч tn-avtootpravkas)");
+            if (!tnSend("PUT", "MES")) {
+              islg.skip(stMes, "TN_PUT_MES=false");
+            } else {
+              try {
+                const { enabled: autoSendOn } = await getAutoSendState(jwt);
+                if (!autoSendOn) {
+                  islg.skip(stMes, "Автоотправка выключена");
+                } else {
+                  await sendEmergencyTnToMes({
+                    raw: mergedRaw,
+                    guid: mapped.guid,
+                    tnNumber: mapped.number,
+                    code: mesCode,
+                    statusName: nextStatus,
+                  });
+                  islg.success(stMes, `KD_TP_NOTIFICATION=${mesCode}`);
+                }
+              } catch (e) {
+                islg.fail(stMes, e?.message || String(e));
+                console.error(
+                  "[МосЭнергоСбыт] аварийная PUT: ошибка отправки:",
+                  e?.response?.data ? JSON.stringify(e.response.data) : e?.message || e
+                );
+              }
+            }
+          }
+        }
+
         if ((needEddsPlanned || needEddsRestore) && !needEddsDelete) {
           // Этап 10 — Отправка плановой в ЕДДС
           if (!tnSend("PUT", "EDDS")) {
@@ -2028,6 +2063,35 @@ router.post("/", async (req, res) => {
               console.warn("[autosend] Ошибка проверки флага автоотправки:", e?.message);
             }
             } // TN_SEND_EDDS (Этап 5а)
+          }
+
+          // Этап 5.55 — Автоотправка аварийной ТН в МосЭнергосбыт (СУВК, свитч tn-avtootpravkas)
+          if (isEmergency) {
+            const stMes = islg.start(5.55, "Автоотправка в МосЭнергосбыт (авария, свитч tn-avtootpravkas)");
+            if (!tnSend("POST", "MES")) {
+              islg.skip(stMes, "TN_POST_MES=false");
+            } else {
+              try {
+                const { enabled: autoSendOn } = await getAutoSendState(jwt);
+                if (!autoSendOn) {
+                  islg.skip(stMes, "Автоотправка выключена");
+                } else {
+                  const r = await sendEmergencyTnToMes({
+                    raw: item?.data || {},
+                    guid: item.guid,
+                    tnNumber: item.number,
+                    statusName: item?.STATUS_NAME || item?.data?.STATUS_NAME,
+                  });
+                  islg.success(stMes, `KD_TP_NOTIFICATION=${r.item.KD_TP_NOTIFICATION}`);
+                }
+              } catch (e) {
+                islg.fail(stMes, e?.message || String(e));
+                console.error(
+                  "[МосЭнергоСбыт] аварийная POST: ошибка отправки:",
+                  e?.response?.data ? JSON.stringify(e.response.data) : e?.message || e
+                );
+              }
+            }
           }
 
           // Этап 5.9 — Пост в канал press «Мособлэнерго24» (только аварийные).
