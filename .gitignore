@@ -8,3 +8,4 @@ data/pesMaxSubscriptions.json
 data/tnMaxClosed.json
 .playwright-cli/
 .DS_Store
+data/mesSendCounter.json

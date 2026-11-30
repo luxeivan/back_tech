@@ -1,5 +1,5 @@
-const dayjs = require("dayjs");
 const { KD_ORG } = require("./config");
+const { nextSeq, peekSeq } = require("./sendCounter");
 const { clean, normalizeBaseType, splitFirst, toIsoT } = require("./utils");
 
 function getBaseTypeFromPayload(p = {}) {
@@ -34,10 +34,11 @@ function getExternalIdFromTn(tn) {
   );
 }
 
-function buildRegistryExternalId(externalId) {
+function buildRegistryExternalId(externalId, { increment = true } = {}) {
   const base = clean(externalId) || "mosoblenergo";
   const safeBase = base.replace(/[^\w.-]+/g, "_").slice(0, 80);
-  return `${safeBase}_${dayjs().format("YYYYMMDDHHmmss")}`;
+  const seq = increment ? nextSeq(base) : peekSeq(base);
+  return `${safeBase}_${seq}`;
 }
 
 function mapNotification(tn) {
@@ -131,10 +132,66 @@ function buildRegistryItem(tn, idx = 1) {
   return item;
 }
 
+// ── Плановые отключения (ТЗ «Плановые отключения», ФТ-14/ФТ-15) ─────────────
+// Код уведомления определяется заполненностью поля МОДУСа:
+//   F81_290_RECOVERYDATETIME → 6 (отмена/окончание), STARTDATETIME → 4 (начало работ),
+//   F81_060_EVENTDATETIME → 3 (плановое отключение).
+
+function parseFiasAll(v) {
+  const val = clean(v);
+  if (!val) return [];
+  return Array.from(
+    new Set(
+      val
+        .split(/[;,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+}
+
+function pickPlannedMesCode(raw = {}) {
+  if (clean(raw.F81_290_RECOVERYDATETIME)) return "6";
+  if (clean(raw.STARTDATETIME)) return "4";
+  if (clean(raw.F81_060_EVENTDATETIME)) return "3";
+  return null;
+}
+
+function buildPlannedRegistryItem(raw = {}, idx = 1, { forceCode } = {}) {
+  const code = forceCode || pickPlannedMesCode(raw);
+  if (!code) return null;
+
+  const fias = parseFiasAll(raw.FIAS_LIST).join("; ");
+  // ФТ-14: код 3 → F81_060_EVENTDATETIME, код 4 → STARTDATETIME;
+  // для кода 6 источник не указан — берём плановое время отключения.
+  const dateOff =
+    code === "4" ? toIsoT(raw.STARTDATETIME) : toIsoT(raw.F81_060_EVENTDATETIME);
+  // ФТ-14: код 3/4 → F81_070_RESTOR_SUPPLAYDATETIME, код 6 → F81_290_RECOVERYDATETIME.
+  const dateRest =
+    code === "6"
+      ? toIsoT(raw.F81_290_RECOVERYDATETIME) ||
+        toIsoT(raw.F81_070_RESTOR_SUPPLAYDATETIME)
+      : toIsoT(raw.F81_070_RESTOR_SUPPLAYDATETIME);
+
+  const item = {
+    id_regline_ext: String(clean(raw.F81_010_NUMBER) || idx),
+    kd_tp_client: 1,
+  };
+  if (fias) item.GUID_FIAS_HOUSE = fias;
+  item.KD_TP_NOTIFICATION = code;
+  if (dateOff) item.DT_OUTAGE_TIME_PLANNED = dateOff;
+  if (dateRest) item.DT_RESTORATION_TIME_PLANNED = dateRest;
+  item.KD_ORG = KD_ORG;
+
+  return item;
+}
+
 module.exports = {
+  buildPlannedRegistryItem,
   buildRegistryExternalId,
   buildRegistryItem,
   buildRegistryItemFromMesPayload,
   getExternalIdFromPayload,
   getExternalIdFromTn,
+  pickPlannedMesCode,
 };

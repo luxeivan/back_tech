@@ -77,7 +77,7 @@ router.post("/upload", express.json({ limit: "20mb" }), async (req, res) => {
         dryRun: true,
         id_registry: fakeId,
         session: "TEST-SESSION",
-        id_registry_ext: buildRegistryExternalId(externalId),
+        id_registry_ext: buildRegistryExternalId(externalId, { increment: false }),
         vl_registry: items,
       });
     }

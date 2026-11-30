@@ -28,6 +28,11 @@ const {
 } = require("../services/tnmax/pressPlannedScheduler");
 const { logAuditEvent } = require("../services/auditLogger");
 const { tnSend } = require("../services/tnSendFlags");
+const {
+  pickPlannedMesCode,
+  resolvePlannedMesCode,
+  sendPlannedTnToMes,
+} = require("./mes/plannedSender");
 require("dotenv").config();
 
 // ── Журнал отправок (zhurnal-otpravkis) ─────────────────────────────────────
@@ -1538,6 +1543,38 @@ router.put("/", async (req, res) => {
           } // TN_SEND_EDDS (Этап 10)
         }
 
+        // Этап 10.5 — Отправка плановой в МосЭнергосбыт (СУВК 2.0, ТЗ ФТ-13)
+        if (isPlanned) {
+          const stMes = islg.start(10.5, "Отправка плановой в МосЭнергосбыт (СУВК)");
+          const mesCode = resolvePlannedMesCode({
+            raw: mergedRaw,
+            prevRaw: currentRaw,
+            statusChanged,
+            nextStatus,
+          });
+          if (!mesCode) {
+            islg.skip(stMes, "нет изменений для уведомления (код/даты прежние)");
+          } else if (!tnSend("PUT", "MES")) {
+            islg.skip(stMes, "TN_PUT_MES=false");
+          } else {
+            try {
+              await sendPlannedTnToMes({
+                raw: mergedRaw,
+                guid: mapped.guid,
+                tnNumber: mapped.number,
+                code: mesCode,
+              });
+              islg.success(stMes, `KD_TP_NOTIFICATION=${mesCode}`);
+            } catch (e) {
+              islg.fail(stMes, e?.message || String(e));
+              console.error(
+                "[МосЭнергоСбыт] плановая PUT: ошибка отправки:",
+                e?.response?.data ? JSON.stringify(e.response.data) : e?.message || e
+              );
+            }
+          }
+        }
+
         if (needEddsDelete) {
           // Этап 11 — Удаление в ЕДДС (DELETE)
           if (!tnSend("PUT", "EDDS")) {
@@ -2063,6 +2100,33 @@ router.post("/", async (req, res) => {
                 } catch (ne) {
                   console.warn("[press-bot] оповещение не отправлено:", ne?.message || ne);
                 }
+              }
+            }
+          }
+
+          // Этап 5.95 — Отправка плановой в МосЭнергосбыт (СУВК 2.0, ТЗ ФТ-13)
+          if (Number(item?.BASE_TYPE ?? item?.data?.BASE_TYPE) === 1) {
+            const stMes = islg.start(5.95, "Отправка плановой в МосЭнергосбыт (СУВК)");
+            const mesCode = pickPlannedMesCode(item?.data || {});
+            if (!mesCode) {
+              islg.skip(stMes, "нет заполненных полей (F81_060/STARTDATETIME/F81_290)");
+            } else if (!tnSend("POST", "MES")) {
+              islg.skip(stMes, "TN_POST_MES=false");
+            } else {
+              try {
+                await sendPlannedTnToMes({
+                  raw: item.data,
+                  guid: item.guid,
+                  tnNumber: item.number,
+                  code: mesCode,
+                });
+                islg.success(stMes, `KD_TP_NOTIFICATION=${mesCode}`);
+              } catch (e) {
+                islg.fail(stMes, e?.message || String(e));
+                console.error(
+                  "[МосЭнергоСбыт] плановая POST: ошибка отправки:",
+                  e?.response?.data ? JSON.stringify(e.response.data) : e?.message || e
+                );
               }
             }
           }
