@@ -5,6 +5,7 @@ const {
   pickPlannedMesCode,
 } = require("./registryMapper");
 const { mesUploadRegistry } = require("./uploadClient");
+const { journalAndNotify } = require("../../services/journal");
 
 // «Закрытие» ТН — у плановых код 6 (отмена/окончание), у аварийных код 2.
 const MES_CLOSE_STATUSES = ["закрыта", "запитана", "удалена"];
@@ -42,7 +43,7 @@ function resolveEmergencyMesCode({ statusChanged, nextStatus }) {
   return null;
 }
 
-async function sendTnToMes({ item, externalId, tnNumber, kind }) {
+async function sendTnToMes({ item, externalId, tnNumber, kind, isPlanned }) {
   if (!item) throw new Error("не удалось собрать строку реестра Мосэнергосбыта");
 
   // Полный JSON строки — чтобы видеть в логах прод-сервера, что именно ушло.
@@ -53,7 +54,27 @@ async function sendTnToMes({ item, externalId, tnNumber, kind }) {
     `[МосЭнергоСбыт] ${kind}: строка реестра (JSON): ${JSON.stringify(item)}`
   );
 
-  const result = await mesUploadRegistry([item], { externalId });
+  // Кружок в столбце «Отправки» — из журнала (target «МЭС» → mes на фронте).
+  let result;
+  try {
+    result = await mesUploadRegistry([item], { externalId });
+  } catch (e) {
+    journalAndNotify({
+      num: tnNumber,
+      guid: externalId,
+      target: "МЭС",
+      message: `Ошибка: ${e?.response?.data?.message || e?.message || e}`,
+      isPlanned,
+    });
+    throw e;
+  }
+  journalAndNotify({
+    num: tnNumber,
+    guid: externalId,
+    target: "МЭС",
+    message: `Данные приняты (id_registry=${result.idRegistry})`,
+    isPlanned,
+  });
 
   console.log(
     `[МосЭнергоСбыт] ${kind}: отправлено id_registry=${result.idRegistry} id_registry_ext=${result.idRegistryExt}`
@@ -71,6 +92,7 @@ async function sendPlannedTnToMes({ raw, guid, tnNumber, code }) {
     externalId: mesExternalId(raw, guid),
     tnNumber,
     kind: "плановая",
+    isPlanned: true,
   });
 }
 
@@ -80,6 +102,7 @@ async function sendEmergencyTnToMes({ raw, guid, tnNumber, code, statusName }) {
     externalId: mesExternalId(raw, guid),
     tnNumber,
     kind: "аварийная",
+    isPlanned: false,
   });
 }
 

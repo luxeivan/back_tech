@@ -20,6 +20,7 @@ const {
 } = require("./registryMapper");
 const { mesCheckStatus, mesUploadRegistry } = require("./uploadClient");
 const { maskSession } = require("./utils");
+const { journalAndNotify } = require("../../services/journal");
 
 logMesEndpoints();
 
@@ -83,9 +84,31 @@ router.post("/upload", express.json({ limit: "20mb" }), async (req, res) => {
     }
 
     console.log(`МосЭнергоСбыт UPLOAD: строк реестра = ${items.length}`);
-    const { idRegistry, idRegistryExt, session } = await mesUploadRegistry(items, {
-      externalId,
+    // Кружок в столбце «Отправки» — из журнала: плановые → запись [1], аварийные → [0].
+    const isPlanned = ["3", "4", "6"].includes(String(items[0]?.KD_TP_NOTIFICATION));
+    const journalNum =
+      list[0]?.number ?? list[0]?.data?.number ?? req.body?.number ?? null;
+    let uploadRes;
+    try {
+      uploadRes = await mesUploadRegistry(items, { externalId });
+    } catch (e) {
+      journalAndNotify({
+        num: journalNum,
+        guid: externalId,
+        target: "МЭС",
+        message: `Ошибка: ${e?.response?.data?.message || e?.message || e}`,
+        isPlanned,
+      });
+      throw e;
+    }
+    journalAndNotify({
+      num: journalNum,
+      guid: externalId,
+      target: "МЭС",
+      message: `Данные приняты (id_registry=${uploadRes.idRegistry})`,
+      isPlanned,
     });
+    const { idRegistry, idRegistryExt, session } = uploadRes;
     console.log("МосЭнергоСбыт: id_registry =", idRegistry);
     console.log("МосЭнергоСбыт: id_registry_ext =", idRegistryExt);
 

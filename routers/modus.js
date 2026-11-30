@@ -2083,6 +2083,25 @@ router.post("/", async (req, res) => {
                     statusName: item?.STATUS_NAME || item?.data?.STATUS_NAME,
                   });
                   islg.success(stMes, `KD_TP_NOTIFICATION=${r.item.KD_TP_NOTIFICATION}`);
+                  // Флаг «Отправлено» в модалке — как sendedEdds у авто-ЕДДС.
+                  try {
+                    await axios.put(
+                      `${urlStrapi}/api/teh-narusheniyas/${created?.documentId || createdId}`,
+                      { data: { sendedMosEnergoSbit: true } },
+                      { headers: { Authorization: `Bearer ${jwt}` }, timeout: 15000 }
+                    );
+                    console.log(`[autosend] GUID=${item?.guid} sendedMosEnergoSbit=true проставлен`);
+                  } catch (fe) {
+                    console.warn("[autosend] Не удалось проставить sendedMosEnergoSbit:", fe?.response?.status || fe?.message);
+                  }
+                  broadcast({
+                    type: "tn-upsert",
+                    source: "modus",
+                    action: "autosend-mes",
+                    id: created?.documentId || createdId,
+                    guid: item?.guid || null,
+                    timestamp: Date.now(),
+                  });
                 }
               } catch (e) {
                 islg.fail(stMes, e?.message || String(e));
