@@ -29,9 +29,9 @@ const router = express.Router();
 router.post("/upload", express.json({ limit: "20mb" }), async (req, res) => {
   const startedAt = Date.now();
   let auditDetails = { result: "unknown" };
+  let items = [];
   try {
     const body = req.body || {};
-    let items = [];
     let externalId = null;
 
     const list = Array.isArray(body?.tns)
@@ -123,6 +123,7 @@ router.post("/upload", express.json({ limit: "20mb" }), async (req, res) => {
       id_registry: idRegistry,
       id_registry_ext: idRegistryExt,
       session: maskSession(session),
+      vl_registry: items,
     });
   } catch (e) {
     const status = e?.response?.status || 502;
@@ -142,6 +143,7 @@ router.post("/upload", express.json({ limit: "20mb" }), async (req, res) => {
       message: e?.message || "Ошибка загрузки",
       code: e?.code,
       details,
+      vl_registry: items,
     });
   } finally {
     setImmediate(() => {
