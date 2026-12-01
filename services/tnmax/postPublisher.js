@@ -420,11 +420,13 @@ async function publishClosePost({ jwt, guid, raw, firstDescription, firstMid, fi
 
   let mid = "-";
   let url = "-";
+  // На уровне функции: финальный return читает payload.link, а else-блок ниже
+  // его не переживает (блок scope) — иначе ReferenceError на каждом закрытии.
+  const payload = { text: postText };
   if (!sendOo) {
     tablesNote += " канал ОО пропущен (MAX_OO=false);";
     console.log(`[tnmax] закрытие ОО пропущено (TN_${p}_MAX_OO=false, guid=${guid})`);
   } else {
-  const payload = { text: postText };
   if (firstMid) {
     payload.link = { type: "reply", mid: firstMid };
     console.log(`[tnmax] пост закрытия: ссылка-ответ на mid=${firstMid}`);

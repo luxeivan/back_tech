@@ -1159,16 +1159,23 @@ router.put("/", async (req, res) => {
             } else if (!recoveryAt) {
               islg.skip(st85, "нет F81_070/F81_290 (время восстановления)");
             } else {
-              const result = await publishClosePost({
-                jwt,
-                guid: mapped.guid,
-                raw: rawItem,
-                firstDescription,
-                firstMid,
-                firstIncidentMid,
-              });
-              if (result.ok) islg.success(st85, result.message);
-              else islg.fail(st85, result.message);
+              // try/catch обязателен: ошибка поста в MAX не должна убивать
+              // последующие этапы (в т.ч. отправку закрытия в ЕДДС).
+              try {
+                const result = await publishClosePost({
+                  jwt,
+                  guid: mapped.guid,
+                  raw: rawItem,
+                  firstDescription,
+                  firstMid,
+                  firstIncidentMid,
+                });
+                if (result.ok) islg.success(st85, result.message);
+                else islg.fail(st85, result.message);
+              } catch (e) {
+                islg.fail(st85, e?.message || String(e));
+                console.error(`[modus→max] Ошибка поста-закрытия guid=${mapped.guid}:`, e?.message || e);
+              }
             }
           }
         }
