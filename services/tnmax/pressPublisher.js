@@ -7,7 +7,6 @@
 // TN_*_VK + VK_PRESS_ENABLED_LOCAL (isVkPressEnabled). Работает и «только в ВК».
 const fs = require("fs");
 const path = require("path");
-const crypto = require("crypto");
 const axios = require("axios");
 const { sendToChannel, uploadImage, deleteStoredMids } = require("./tnMaxChannel");
 const { tnSend } = require("../tnSendFlags");
@@ -15,7 +14,6 @@ const {
   mirrorToWall,
   deleteWallPost,
   isVkPressEnabled,
-  uploadWallPhoto,
 } = require("../vk/vkWall");
 const {
   buildPressPlannedText,
@@ -48,28 +46,6 @@ function loadEmergencyImage() {
     emergencyImageCache = null;
   }
   return emergencyImageCache;
-}
-
-// Фото аварийного поста в VK: тот же файл, что шлют MAX press/бот (assets/),
-// — загружаем на стену сообщества и кэшируем id в data/ (маунт docker), чтобы
-// не плодить копии в альбоме после рестартов. VK внешние ссылки не рендерит.
-const VK_EMERGENCY_PHOTO_CACHE = path.join(__dirname, "../../data/vk-emergency-photo.json");
-
-async function ensureEmergencyVkPhotoId(image) {
-  const hash = crypto.createHash("md5").update(image.buffer).digest("hex");
-  try {
-    const cached = JSON.parse(fs.readFileSync(VK_EMERGENCY_PHOTO_CACHE, "utf8"));
-    if (cached?.hash === hash && cached?.photoId) return String(cached.photoId);
-  } catch {
-    /* кэша нет — загружаем */
-  }
-  const photoId = await uploadWallPhoto(image.buffer, image.filename);
-  try {
-    fs.writeFileSync(VK_EMERGENCY_PHOTO_CACHE, JSON.stringify({ hash, photoId }));
-  } catch (e) {
-    console.warn("[press] кэш VK-фото аварийного не сохранён:", e.message);
-  }
-  return photoId;
 }
 
 async function sendWithRetry(payload, label, sentMids) {
@@ -247,9 +223,8 @@ async function publishPressPost({ jwt, guid, raw, urlStrapi, midDocId }) {
 
   // Картинка: у плановых — округа (tn-okruga.img_plan), у внеплановых — статичная
   // из assets/. Падение картинки не валит пост. vkPhotoId — фото альбома VK
-  // для зеркала (плановая — из реестра tn-okruga; внеплановая — тот же файл,
-  // что и в MAX, загружается в альбом VK; env VK_PRESS_EMERGENCY_PHOTO_ID —
-  // явный оверрайд).
+  // для зеркала (плановая — из реестра tn-okruga; внеплановая — id из env
+  // VK_PRESS_EMERGENCY_PHOTO_ID, фото заливается в альбом вручную один раз).
   let image = null;
   let imageNote = "";
   let vkPhotoId = null;
@@ -270,12 +245,8 @@ async function publishPressPost({ jwt, guid, raw, urlStrapi, midDocId }) {
     image = loadEmergencyImage();
     if (!image) imageNote = "; картинка из assets/ не найдена";
     vkPhotoId = String(process.env.VK_PRESS_EMERGENCY_PHOTO_ID || "").trim() || null;
-    if (!vkPhotoId && image && isVkPressEnabled("POST")) {
-      try {
-        vkPhotoId = await ensureEmergencyVkPhotoId(image);
-      } catch (ue) {
-        console.warn(`[press] фото аварийного не загрузилось в VK (guid=${guid}):`, ue?.message || ue);
-      }
+    if (!vkPhotoId && isVkPressEnabled("POST")) {
+      console.warn(`[press] VK_PRESS_EMERGENCY_PHOTO_ID не задан — аварийный пост в VK уйдёт без фото (guid=${guid})`);
     }
   }
 
