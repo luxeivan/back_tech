@@ -3,14 +3,19 @@
 // Внеплановые: текст по шаблону пресс-службы; ADDRESS_LIST пустой → не публикуем;
 // картинка — статичный файл из репо assets/ (оригинал: Media Library Strapi /social/avarini).
 // После отправки mid → mid_MAX_press, текст → description_MAX_press (поля Text/long).
+// Каналы независимы: MAX-отправка под TN_POST/TN_PUT_MAX_PRESS, зеркало VK — под
+// TN_*_VK + VK_PRESS_ENABLED_LOCAL (isVkPressEnabled). Работает и «только в ВК».
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const axios = require("axios");
 const { sendToChannel, uploadImage, deleteStoredMids } = require("./tnMaxChannel");
+const { tnSend } = require("../tnSendFlags");
 const {
   mirrorToWall,
   deleteWallPost,
   isVkPressEnabled,
+  uploadWallPhoto,
 } = require("../vk/vkWall");
 const {
   buildPressPlannedText,
@@ -43,6 +48,28 @@ function loadEmergencyImage() {
     emergencyImageCache = null;
   }
   return emergencyImageCache;
+}
+
+// Фото аварийного поста в VK: тот же файл, что шлют MAX press/бот (assets/),
+// — загружаем на стену сообщества и кэшируем id в data/ (маунт docker), чтобы
+// не плодить копии в альбоме после рестартов. VK внешние ссылки не рендерит.
+const VK_EMERGENCY_PHOTO_CACHE = path.join(__dirname, "../../data/vk-emergency-photo.json");
+
+async function ensureEmergencyVkPhotoId(image) {
+  const hash = crypto.createHash("md5").update(image.buffer).digest("hex");
+  try {
+    const cached = JSON.parse(fs.readFileSync(VK_EMERGENCY_PHOTO_CACHE, "utf8"));
+    if (cached?.hash === hash && cached?.photoId) return String(cached.photoId);
+  } catch {
+    /* кэша нет — загружаем */
+  }
+  const photoId = await uploadWallPhoto(image.buffer, image.filename);
+  try {
+    fs.writeFileSync(VK_EMERGENCY_PHOTO_CACHE, JSON.stringify({ hash, photoId }));
+  } catch (e) {
+    console.warn("[press] кэш VK-фото аварийного не сохранён:", e.message);
+  }
+  return photoId;
 }
 
 async function sendWithRetry(payload, label, sentMids) {
@@ -220,7 +247,9 @@ async function publishPressPost({ jwt, guid, raw, urlStrapi, midDocId }) {
 
   // Картинка: у плановых — округа (tn-okruga.img_plan), у внеплановых — статичная
   // из assets/. Падение картинки не валит пост. vkPhotoId — фото альбома VK
-  // для зеркала (плановая — из реестра tn-okruga, внеплановая — из env).
+  // для зеркала (плановая — из реестра tn-okruga; внеплановая — тот же файл,
+  // что и в MAX, загружается в альбом VK; env VK_PRESS_EMERGENCY_PHOTO_ID —
+  // явный оверрайд).
   let image = null;
   let imageNote = "";
   let vkPhotoId = null;
@@ -241,25 +270,35 @@ async function publishPressPost({ jwt, guid, raw, urlStrapi, midDocId }) {
     image = loadEmergencyImage();
     if (!image) imageNote = "; картинка из assets/ не найдена";
     vkPhotoId = String(process.env.VK_PRESS_EMERGENCY_PHOTO_ID || "").trim() || null;
+    if (!vkPhotoId && image && isVkPressEnabled("POST")) {
+      try {
+        vkPhotoId = await ensureEmergencyVkPhotoId(image);
+      } catch (ue) {
+        console.warn(`[press] фото аварийного не загрузилось в VK (guid=${guid}):`, ue?.message || ue);
+      }
+    }
   }
 
+  const maxEnabled = tnSend("POST", "MAX_PRESS");
   const chunks = splitPressText(postText);
   const sentMids = [];
   try {
-    for (let i = 0; i < chunks.length; i += 1) {
-      // Все press-шаблоны — HTML (жирные лейблы/заголовки в <b>)
-      const payload = { text: chunks[i], format: "html" };
-      if (i === 0 && image) {
-        try {
-          const mediaToken = await uploadImage(image.buffer, image.filename, "press");
-          payload.attachments = [{ type: "image", payload: { token: mediaToken } }];
-        } catch (ue) {
-          imageNote = `; картинка НЕ отправлена: ${ue?.response?.data?.message || ue?.message}`;
-          console.warn(`[press] upload image failed (guid=${guid}):`, ue?.message);
+    if (maxEnabled) {
+      for (let i = 0; i < chunks.length; i += 1) {
+        // Все press-шаблоны — HTML (жирные лейблы/заголовки в <b>)
+        const payload = { text: chunks[i], format: "html" };
+        if (i === 0 && image) {
+          try {
+            const mediaToken = await uploadImage(image.buffer, image.filename, "press");
+            payload.attachments = [{ type: "image", payload: { token: mediaToken } }];
+          } catch (ue) {
+            imageNote = `; картинка НЕ отправлена: ${ue?.response?.data?.message || ue?.message}`;
+            console.warn(`[press] upload image failed (guid=${guid}):`, ue?.message);
+          }
         }
+        await sendWithRetry(payload, isPlanned ? `плановая чанк ${i + 1}/${chunks.length}` : `внеплановая чанк ${i + 1}/${chunks.length}`, sentMids);
+        if (i < chunks.length - 1) await new Promise((r) => setTimeout(r, SEND_PAUSE_MS));
       }
-      await sendWithRetry(payload, isPlanned ? `плановая чанк ${i + 1}/${chunks.length}` : `внеплановая чанк ${i + 1}/${chunks.length}`, sentMids);
-      if (i < chunks.length - 1) await new Promise((r) => setTimeout(r, SEND_PAUSE_MS));
     }
   } catch (se) {
     return {
@@ -275,14 +314,15 @@ async function publishPressPost({ jwt, guid, raw, urlStrapi, midDocId }) {
     label: `${isPlanned ? "плановая" : "внеплановая"} guid=${guid}`,
   });
 
-  // Сохранение mid/текста в Strapi (для последующего редактирования/удаления)
+  // Сохранение mid/текста в Strapi (для последующего редактирования/удаления).
+  // При VK-only (MAX выкл) сохраняем post_id_press_vk и текст — без mid.
   let saveNote = "";
-  if (midDocId && sentMids.length) {
+  if (midDocId && (sentMids.length || vk.postId)) {
     const { midError, textError, vkError } = await savePressMeta({
       jwt,
       urlStrapi,
       midDocId,
-      mids: sentMids.join(","),
+      mids: sentMids.length ? sentMids.join(",") : null,
       postText,
       vkPostId: vk.postId,
     });
@@ -294,7 +334,9 @@ async function publishPressPost({ jwt, guid, raw, urlStrapi, midDocId }) {
     }
     saveNote = textError
       ? `, текст НЕ сохранён: ${textError} (поле должно быть Text/long)`
-      : ", mid+текст сохранены";
+      : sentMids.length
+        ? ", mid+текст сохранены"
+        : ", текст сохранён";
     if (vk.postId && vkError) {
       saveNote += `; ВК post_id НЕ сохранён: ${vkError}`;
     }
@@ -305,7 +347,8 @@ async function publishPressPost({ jwt, guid, raw, urlStrapi, midDocId }) {
   return {
     ok: true,
     message:
-      `${isPlanned ? "плановая" : "внеплановая"} guid=${guid} mid=${sentMids.join(",")}` +
+      `${isPlanned ? "плановая" : "внеплановая"} guid=${guid} mid=${sentMids.join(",") || "-"}` +
+      `${maxEnabled ? "" : " (MAX выключен: TN_POST_MAX_PRESS=false)"}` +
       `${chunks.length > 1 ? ` сообщений=${chunks.length}` : ""}` +
       `${image && sentMids.length ? " +картинка" : ""}${saveNote}${vk.note}${imageNote}`,
   };
@@ -318,6 +361,7 @@ async function deletePressPost({ jwt, urlStrapi, tnId, storedMid }) {
   if (!tnId && !storedMid) return { ok: false, message: "нет tnId и storedMid" };
 
   const vkEnabled = isVkPressEnabled("PUT");
+  const maxEnabled = tnSend("PUT", "MAX_PRESS");
   let mid = storedMid || null;
   let vkPostId = null;
   if (tnId && (!mid || vkEnabled)) {
@@ -371,13 +415,16 @@ async function deletePressPost({ jwt, urlStrapi, tnId, storedMid }) {
     }
   };
 
-  if (!mid) {
+  if (!mid || !maxEnabled) {
     const vkClearError = await clearVkField();
     if (vkClearError) {
-      return { ok: false, message: `mid не сохранён; ВК удалён, но поле не очищено: ${vkClearError}` };
+      return { ok: false, message: `ВК удалён, но поле post_id_press_vk не очищено: ${vkClearError}${vkNote}` };
     }
-    if (!vkNote) return { ok: true, message: "mid не сохранён — нечего удалять" };
-    return { ok: true, message: `mid не сохранён${vkNote}` };
+    if (!mid) {
+      if (!vkNote) return { ok: true, message: "mid не сохранён — нечего удалять" };
+      return { ok: true, message: `mid не сохранён${vkNote}` };
+    }
+    return { ok: true, message: `TN_PUT_MAX_PRESS=false — mid=${mid} не трогаем${vkNote}` };
   }
 
   const { deleted, failed } = await deleteStoredMids(mid, "press");
@@ -443,23 +490,26 @@ async function publishPressGroupPost({ jwt, urlStrapi, district, entries, member
   }
   if (!postText.trim()) return { ok: false, message: "пустой текст поста" };
 
+  const maxEnabled = tnSend("POST", "MAX_PRESS");
   const chunks = splitPressText(postText);
   const sentMids = [];
   try {
-    for (let i = 0; i < chunks.length; i += 1) {
-      // Групповой шаблон тоже HTML (заголовок <h2>, дата/причина в <b>)
-      const payload = { text: chunks[i], format: "html" };
-      if (i === 0 && image) {
-        try {
-          const mediaToken = await uploadImage(image.buffer, image.filename, "press");
-          payload.attachments = [{ type: "image", payload: { token: mediaToken } }];
-        } catch (ue) {
-          imageNote = `; картинка НЕ отправлена: ${ue?.response?.data?.message || ue?.message}`;
-          console.warn(`[press] upload image failed (округ=${district}):`, ue?.message);
+    if (maxEnabled) {
+      for (let i = 0; i < chunks.length; i += 1) {
+        // Групповой шаблон тоже HTML (заголовок <h2>, дата/причина в <b>)
+        const payload = { text: chunks[i], format: "html" };
+        if (i === 0 && image) {
+          try {
+            const mediaToken = await uploadImage(image.buffer, image.filename, "press");
+            payload.attachments = [{ type: "image", payload: { token: mediaToken } }];
+          } catch (ue) {
+            imageNote = `; картинка НЕ отправлена: ${ue?.response?.data?.message || ue?.message}`;
+            console.warn(`[press] upload image failed (округ=${district}):`, ue?.message);
+          }
         }
+        await sendWithRetry(payload, `группа ${district} чанк ${i + 1}/${chunks.length}`, sentMids);
+        if (i < chunks.length - 1) await new Promise((r) => setTimeout(r, SEND_PAUSE_MS));
       }
-      await sendWithRetry(payload, `группа ${district} чанк ${i + 1}/${chunks.length}`, sentMids);
-      if (i < chunks.length - 1) await new Promise((r) => setTimeout(r, SEND_PAUSE_MS));
     }
   } catch (se) {
     return {
@@ -496,7 +546,8 @@ async function publishPressGroupPost({ jwt, urlStrapi, district, entries, member
   return {
     ok: saveErrors.length === 0,
     message:
-      `группа ${district}: ТН=${entries.length} mid=${mids}` +
+      `группа ${district}: ТН=${entries.length} mid=${mids || "-"}` +
+      `${maxEnabled ? "" : " (MAX выключен: TN_POST_MAX_PRESS=false)"}` +
       `${chunks.length > 1 ? ` сообщений=${chunks.length}` : ""}` +
       `${image && sentMids.length ? " +картинка" : ""}` +
       `${saveErrors.length ? `; НЕ сохранено: ${saveErrors.join("; ")}` : "; mid/текст всем участникам"}` +

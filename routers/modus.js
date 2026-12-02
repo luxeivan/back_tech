@@ -28,6 +28,7 @@ const {
 } = require("../services/tnmax/pressPlannedScheduler");
 const { logAuditEvent } = require("../services/auditLogger");
 const { tnSend } = require("../services/tnSendFlags");
+const { isVkPressEnabled } = require("../services/vk/vkWall");
 const {
   pickPlannedMesCode,
   resolveEmergencyMesCode,
@@ -876,8 +877,8 @@ router.put("/", async (req, res) => {
         // Этап 5.5 — Удаление ошибочной ТН из MAX (номер=-1 → пост гасим: канал ОО + группа И + press)
         if (Number(mapped.number) === -1) {
           const st55 = islg.start(5.5, "Удаление ошибочной ТН из MAX (номер=-1)");
-          if (!tnSend("PUT", "MAX_OO") && !tnSend("PUT", "MAX_I") && !tnSend("PUT", "MAX_PRESS")) {
-            islg.skip(st55, "TN_PUT_MAX_OO/I/MAX_PRESS=false");
+          if (!tnSend("PUT", "MAX_OO") && !tnSend("PUT", "MAX_I") && !tnSend("PUT", "MAX_PRESS") && !isVkPressEnabled("PUT")) {
+            islg.skip(st55, "TN_PUT_MAX_OO/I/MAX_PRESS=false, VK выключен");
           } else {
           const storedMid =
             found?.mid_MAX_operativnayObstanovka ||
@@ -889,9 +890,10 @@ router.put("/", async (req, res) => {
             found?.mid_MAX_press || currentAttrs?.mid_MAX_press || null;
           if (
             !((tnSend("PUT", "MAX_OO") && storedMid) || (tnSend("PUT", "MAX_I") && storedIncidentMid)) &&
-            !(tnSend("PUT", "MAX_PRESS") && storedPressMid)
+            !(tnSend("PUT", "MAX_PRESS") && storedPressMid) &&
+            !isVkPressEnabled("PUT")
           ) {
-            islg.skip(st55, "mid не сохранён / флаги выключены — пост в MAX не отправлялся");
+            islg.skip(st55, "mid не сохранён / флаги выключены — пост не отправлялся");
           } else {
             const notes = [];
             let hadError = false;
@@ -957,7 +959,7 @@ router.put("/", async (req, res) => {
               }
             }
             // Канал press — публичный: ошибка валит этап (как ОО)
-            if (storedPressMid && tnSend("PUT", "MAX_PRESS")) {
+            if ((storedPressMid && tnSend("PUT", "MAX_PRESS")) || isVkPressEnabled("PUT")) {
               try {
                 const pr = await deletePressPost({
                   jwt,
@@ -1187,14 +1189,16 @@ router.put("/", async (req, res) => {
         {
           const storedPressMid =
             currentAttrs?.mid_MAX_press || found?.mid_MAX_press || null;
+          const storedVkPostId =
+            currentAttrs?.post_id_press_vk || found?.post_id_press_vk || null;
           const pressFinal = nextBaseType === 0 && isFinalStatus(nextStatus);
           // Тихо, если гасить нечего и статус не менялся — не засоряем журнал
-          if (pressFinal && (storedPressMid || statusChanged)) {
+          if (pressFinal && (storedPressMid || storedVkPostId || statusChanged)) {
             const st86 = islg.start(8.6, "Гашение поста press (внеплановая не открыта)");
-            if (!tnSend("PUT", "MAX_PRESS")) {
-              islg.skip(st86, "TN_PUT_MAX_PRESS=false");
-            } else if (!storedPressMid) {
-              islg.skip(st86, "mid не сохранён — пост в press не отправлялся");
+            if (!tnSend("PUT", "MAX_PRESS") && !isVkPressEnabled("PUT")) {
+              islg.skip(st86, "TN_PUT_MAX_PRESS=false, VK выключен");
+            } else if (!storedPressMid && !storedVkPostId) {
+              islg.skip(st86, "mid/post_id не сохранены — пост в press не отправлялся");
             } else {
               try {
                 const pr = await deletePressPost({
@@ -1721,19 +1725,29 @@ router.put("/", async (req, res) => {
         // Этап 12 — Удаление «удалённых» из Strapi (только для плановых)
         if (isPlanned && nextStatus === "удалена") {
           const st12 = islg.start(12, "Удаление плановой ТН из Strapi (status=удалена)");
-          // Сначала гасим пост в press — НО только если этот mid не общий
+          // Сначала гасим пост в press — НО только если этот mid/post_id не общий
           // с другими живыми участниками группового поста (гашение = потеря поста для них)
           try {
             const storedPressMid =
               currentAttrs?.mid_MAX_press || found?.mid_MAX_press || null;
-            if (storedPressMid) {
-              const firstMid = String(storedPressMid).split(",")[0].trim();
+            const storedVkPostId =
+              currentAttrs?.post_id_press_vk || found?.post_id_press_vk || null;
+            // Общий идентификатор группового поста: mid (MAX) или post_id_press_vk (VK-only)
+            const sharedField = storedPressMid
+              ? "mid_MAX_press"
+              : storedVkPostId
+                ? "post_id_press_vk"
+                : null;
+            const sharedValue = storedPressMid
+              ? String(storedPressMid).split(",")[0].trim()
+              : storedVkPostId;
+            if (sharedField) {
               let sharedWithAlive = false;
               try {
                 const siblings = await axios.get(`${urlStrapi}/api/teh-narusheniyas`, {
                   headers: { Authorization: `Bearer ${jwt}` },
                   params: {
-                    "filters[mid_MAX_press][$containsi]": firstMid,
+                    [`filters[${sharedField}][$containsi]`]: sharedValue,
                     "filters[guid][$ne]": mapped.guid,
                     "pagination[pageSize]": 50,
                     "fields[0]": "guid",
@@ -2142,8 +2156,8 @@ router.post("/", async (req, res) => {
               }
             } else {
               const pressRaw = { ...(item?.data || {}), ...item };
-              if (!tnSend("POST", "MAX_PRESS")) {
-                islg.skip(st9, "TN_POST_MAX_PRESS=false");
+              if (!tnSend("POST", "MAX_PRESS") && !isVkPressEnabled("POST")) {
+                islg.skip(st9, "TN_POST_MAX_PRESS=false, VK выключен");
               } else {
               try {
                 const result = await publishPressPost({

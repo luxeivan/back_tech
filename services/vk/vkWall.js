@@ -1,9 +1,11 @@
 // Транспорт VK: публикация/удаление записей на стене сообщества press
 // (аналог tnMaxChannel для MAX). Гейт включения — VK_PRESS_ENABLED_LOCAL (как PRESS_MAX_BOT_ENABLED_LOCAL).
-// Картинка: VK не принимает внешние файлы как photo (photos.* закрыты для токена
-// сообщества, ссылки-аттачи не рендерятся) — прикрепляем НАСТОЯЩЕЕ фото альбома
-// по id из реестра vk_photo_id (tn-okruga); нет id → пост уходит текстом.
+// Картинка: VK не принимает внешние ссылки как photo (ссылки-аттачи не
+// рендерятся) — прикрепляем НАСТОЯЩЕЕ фото альбома сообщества: по id из реестра
+// vk_photo_id (tn-okruga) или загрузкой uploadWallPhoto (photos.* — только
+// user-токен, для токена сообщества закрыты).
 const axios = require("axios");
+const FormData = require("form-data");
 
 const VK_API_BASE = "https://api.vk.com/method";
 const VK_API_VERSION = "5.199";
@@ -106,6 +108,42 @@ async function postToWall(message) {
   };
 }
 
+// Загрузка фото в альбом стены сообщества (photos.getWallUploadServer →
+// POST файла → photos.saveWallPhoto). Нужен VK_PRESS_USER_TOKEN (scope photos).
+// Возвращает голый id фото — для mirrorToWall/attachments=photo-<gid>_<id>.
+async function uploadWallPhoto(buffer, filename = "photo.jpeg") {
+  const { groupId, userToken } = getVkConfig();
+  if (!groupId) throw new Error("Не задан VK_PRESS_GROUP_ID");
+  if (!userToken) throw new Error("Не задан VK_PRESS_USER_TOKEN (photos.* только user-токеном)");
+
+  const srv = await vkApi("photos.getWallUploadServer", { group_id: groupId }, userToken);
+  if (!srv?.upload_url) throw new Error("photos.getWallUploadServer: нет upload_url");
+
+  const form = new FormData();
+  form.append("photo", buffer, {
+    filename,
+    contentType: /\.png$/i.test(filename) ? "image/png" : "image/jpeg",
+  });
+  const up = await axios.post(srv.upload_url, form, {
+    headers: form.getHeaders(),
+    timeout: 60000,
+  });
+  const saved = await vkApi(
+    "photos.saveWallPhoto",
+    {
+      server: up.data.server,
+      photo: up.data.photo,
+      hash: up.data.hash,
+      group_id: groupId,
+    },
+    userToken
+  );
+  const ph = Array.isArray(saved) ? saved[0] : saved;
+  if (!ph?.id) throw new Error(`photos.saveWallPhoto: нет id фото (${JSON.stringify(saved).slice(0, 200)})`);
+  console.log(`[vk] фото загружено на стену: photo-${groupId}_${ph.id}`);
+  return String(ph.id);
+}
+
 // Зеркало press-поста: HTML → текст; картинка — нативное фото альбома по
 // vkPhotoId (photo-<gid>_<id>), нет id → текст без картинки.
 async function mirrorToWall({ html, vkPhotoId } = {}) {
@@ -162,6 +200,7 @@ module.exports = {
   postToWall,
   mirrorToWall,
   deleteWallPost,
+  uploadWallPhoto,
   htmlToVkText,
   isVkPressEnabled,
   extractVkPhotoId,

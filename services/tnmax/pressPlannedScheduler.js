@@ -12,6 +12,7 @@ const { publishPressGroupPost } = require("./pressPublisher");
 const { normalizeDistrictKey, fmtHm, cleanAddressList } = require("./pressTextTemplate");
 const { notifyDistrict } = require("./pressNotifier");
 const { tnSend } = require("../tnSendFlags");
+const { isVkPressEnabled } = require("../vk/vkWall");
 
 const RUN_AT_H_MSK = 7; // 07:30 МСК; в коде ниже сдвиг на +3h в UTC-поля,
 const RUN_AT_M_MSK = 30; // вычитание 3h возвращает реальный момент
@@ -169,10 +170,10 @@ async function runPressPlannedOnce({ reason = "manual", dryRun = false, onlyDist
       continue;
     }
 
-    if (!tnSend("POST", "MAX_PRESS")) {
+    if (!tnSend("POST", "MAX_PRESS") && !isVkPressEnabled("POST")) {
       skipped += 1;
-      console.log(`[press-planned] пропуск ${g.district}: TN_POST_MAX_PRESS=false`);
-      notes.push(`skip: ${g.district} — TN_POST_MAX_PRESS=false`);
+      console.log(`[press-planned] пропуск ${g.district}: TN_POST_MAX_PRESS=false и VK выключен`);
+      notes.push(`skip: ${g.district} — TN_POST_MAX_PRESS=false и VK выключен`);
       continue;
     }
 
