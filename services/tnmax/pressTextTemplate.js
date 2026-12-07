@@ -262,19 +262,18 @@ function buildPressEmergencyText(raw = {}) {
 }
 
 // ── Подписи только для ВК (заказчик; в MAX не встраивать) ──────────────────
-// Плановые — после «Горячей линии», одна новая строка; внеплановые — после
-// «С уважением…» пустая строка ×2 и канал. Крепятся при зеркале на стену.
+// Оба вида: одна пустая строка перед подписью обеспечивается склейкой
+// \n\n в mirrorToWall; суффикс — чистый текст без ведущих переносов.
 const VK_PLANNED_SUBSCRIBE =
   "Подписывайтесь на наш бот – https://max.ru/mosoblenergo_otklyucheniya_bot и канал о плановых отключениях в MAX https://max.ru/mosoblenergo24";
 const VK_EMERGENCY_SUBSCRIBE =
   "Подписывайтесь на наш канал о плановых отключениях в MAX https://max.ru/mosoblenergo24";
 
 // kind: "planned" | "emergency". Возвращает суффикс ПОСЛЕ основного текста
-// (уже без HTML): planned → одна пустая строка не нужна — один \n при склейке
-// в mirrorToWall; emergency → две пустые строки = \n\n\n при склейке.
+// (уже без HTML). Пустая строка перед подписью — забота mirrorToWall.
 function vkPressSubscribeSuffix(kind) {
   if (kind === "planned") return VK_PLANNED_SUBSCRIBE;
-  if (kind === "emergency") return `\n\n${VK_EMERGENCY_SUBSCRIBE}`;
+  if (kind === "emergency") return VK_EMERGENCY_SUBSCRIBE;
   return "";
 }
 

@@ -109,7 +109,7 @@ async function postToWall(message) {
 // Зеркало press-поста: HTML → текст; картинка — нативное фото альбома по
 // vkPhotoId (photo-<gid>_<id>), нет id → текст без картинки.
 // textSuffix — VK-подпись в самом конце (после htmlToVkText, иначе \n схлопнется);
-// в MAX не уходит — только на стену.
+// перед подписью всегда одна пустая строка (\n\n); в MAX не уходит — только на стену.
 async function mirrorToWall({ html, vkPhotoId, textSuffix } = {}) {
   const { groupId, token } = getVkConfig();
   if (!groupId) throw new Error("Не задан VK_PRESS_GROUP_ID");
@@ -117,7 +117,7 @@ async function mirrorToWall({ html, vkPhotoId, textSuffix } = {}) {
 
   let text = htmlToVkText(html);
   if (!text) throw new Error("Пустой текст поста");
-  if (textSuffix) text = `${text}\n${textSuffix}`;
+  if (textSuffix) text = `${text}\n\n${textSuffix}`;
 
   const photoId = extractVkPhotoId(vkPhotoId);
   const attachment = photoId ? `photo-${groupId}_${photoId}` : "";
