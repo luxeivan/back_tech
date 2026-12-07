@@ -22,6 +22,7 @@ const {
   normalizeDistrictKey,
   cleanAddressList,
   splitPressText,
+  vkPressSubscribeSuffix,
 } = require("./pressTextTemplate");
 
 const SEND_PAUSE_MS = 600;
@@ -73,10 +74,16 @@ async function sendWithRetry(payload, label, sentMids) {
 // только лог + сноска в сообщении этапа. post_id → post_id_press_vk.
 // vkPhotoId — фото альбома сообщества из реестра (tn-okruga.vk_photo_id);
 // нет id → пост уходит текстом без картинки.
-async function mirrorPressToVk({ postText, vkPhotoId, label, phase = "POST" }) {
+// kind — «planned»/«emergency»: в конец текста добавляется VK-подпись
+// (только ВК; в MAX и в description_MAX_press не попадает).
+async function mirrorPressToVk({ postText, vkPhotoId, label, phase = "POST", kind }) {
   if (!isVkPressEnabled(phase)) return { postId: null, note: "" };
   try {
-    const r = await mirrorToWall({ html: postText, vkPhotoId });
+    const r = await mirrorToWall({
+      html: postText,
+      vkPhotoId,
+      textSuffix: vkPressSubscribeSuffix(kind),
+    });
     const photoNote = r.attachment ? "" : "; ВК без фото (нет vk_photo_id)";
     console.log(
       `[press] ✓ ВК ${label}: post_id=${r.post_id} url=${r.url || "-"}${photoNote}`
@@ -283,6 +290,7 @@ async function publishPressPost({ jwt, guid, raw, urlStrapi, midDocId }) {
     postText,
     vkPhotoId,
     label: `${isPlanned ? "плановая" : "внеплановая"} guid=${guid}`,
+    kind: isPlanned ? "planned" : "emergency",
   });
 
   // Сохранение mid/текста в Strapi (для последующего редактирования/удаления).
@@ -489,11 +497,12 @@ async function publishPressGroupPost({ jwt, urlStrapi, district, entries, member
     };
   }
 
-  // Зеркало группового поста в VK-стену (после успешного MAX).
+  // Зеркало группового поста в VK-стену (после успешного MAX). Группа — плановые.
   const vk = await mirrorPressToVk({
     postText,
     vkPhotoId,
     label: `группа ${district}`,
+    kind: "planned",
   });
 
   // mid/текст — КАЖДОМУ участнику группы (дедуп по mid_MAX_press)

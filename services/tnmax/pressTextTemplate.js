@@ -261,6 +261,23 @@ function buildPressEmergencyText(raw = {}) {
   return lines.join("\n");
 }
 
+// ── Подписи только для ВК (заказчик; в MAX не встраивать) ──────────────────
+// Плановые — после «Горячей линии», одна новая строка; внеплановые — после
+// «С уважением…» пустая строка ×2 и канал. Крепятся при зеркале на стену.
+const VK_PLANNED_SUBSCRIBE =
+  "Подписывайтесь на наш бот – https://max.ru/mosoblenergo_otklyucheniya_bot и канал о плановых отключениях в MAX https://max.ru/mosoblenergo24";
+const VK_EMERGENCY_SUBSCRIBE =
+  "Подписывайтесь на наш канал о плановых отключениях в MAX https://max.ru/mosoblenergo24";
+
+// kind: "planned" | "emergency". Возвращает суффикс ПОСЛЕ основного текста
+// (уже без HTML): planned → одна пустая строка не нужна — один \n при склейке
+// в mirrorToWall; emergency → две пустые строки = \n\n\n при склейке.
+function vkPressSubscribeSuffix(kind) {
+  if (kind === "planned") return VK_PLANNED_SUBSCRIBE;
+  if (kind === "emergency") return `\n\n${VK_EMERGENCY_SUBSCRIBE}`;
+  return "";
+}
+
 // ── Разбивка по лимиту MAX (4000 символов; 3900 с запасом) ────────────────
 function splitPressText(text, limit = 3900) {
   const src = String(text || "");
@@ -300,6 +317,7 @@ module.exports = {
   buildPressPlannedText,
   buildPressPlannedGroupText,
   buildPressEmergencyText,
+  vkPressSubscribeSuffix,
   normalizeDistrictKey,
   districtTitle,
   cleanAddressList,
