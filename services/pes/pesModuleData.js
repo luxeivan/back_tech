@@ -212,9 +212,15 @@ function poSearchTerm(po) {
   for (const [needle, terms] of PO_SEARCH_OVERRIDES.entries()) {
     if (key.includes(needle) || needle.includes(key)) return terms[0];
   }
+  // При нескольких написаниях одного ПО (голицынск/голицинск) брать needle из
+  // самого запроса, иначе побеждает первый в Map и Strapi-фильтр ничего не найдёт.
+  const titleNeedles = [];
   for (const [needle, label] of PO_TITLE_OVERRIDES.entries()) {
-    if (samePo(label, po)) return needle;
+    if (!samePo(label, po)) continue;
+    titleNeedles.push(needle);
+    if (key.includes(needle) || needle.includes(key)) return needle;
   }
+  if (titleNeedles.length) return titleNeedles[0];
   const [token] = matchTokens(po);
   if (token && token.length > 5 && token.endsWith("ск")) return token.slice(0, -2);
   return token || poNeedle(po);
