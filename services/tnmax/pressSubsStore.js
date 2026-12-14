@@ -138,15 +138,23 @@ async function setSubscribeAll(maxUserId, value) {
   return { updated: true, value: next };
 }
 
-// Все подписчики с их округами — для оповещений (до 100 записей).
+// Все подписчики с их округами — для оповещений. Страницы Strapi (≤100 записей
+// на запрос) догружаются до конца: иначе при >100 подписчиках остальные молча
+// пропускались при рассылке (МБ-27).
 async function getAllSubscribers() {
-  const url =
+  const base =
     `${process.env.URL_STRAPI}/api/${COLLECTION}` +
     `?pagination[pageSize]=100` +
     `&fields[0]=max_user_id&fields[1]=max_chat_id&fields[2]=is_active&fields[3]=subscribe_all` +
     `&populate[tn_okrugas][fields][0]=name`;
-  const data = await req("get", url);
-  return (data?.data || []).map((row) => {
+  const rows = [];
+  for (let page = 1; ; page += 1) {
+    const data = await req("get", `${base}&pagination[page]=${page}`);
+    rows.push(...(data?.data || []));
+    const pageCount = Number(data?.meta?.pagination?.pageCount || 1);
+    if (page >= pageCount) break;
+  }
+  return rows.map((row) => {
     const rel = row.tn_okrugas;
     const list = Array.isArray(rel) ? rel : Array.isArray(rel?.data) ? rel.data : [];
     return {
