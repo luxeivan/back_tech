@@ -2,6 +2,7 @@ const { KD_ORG } = require("./config");
 const { nextSeq, peekSeq } = require("./sendCounter");
 const { clean, normalizeBaseType, toIsoT } = require("./utils");
 const { resolveDamageReason } = require("../../services/damageReason");
+const { fetchMesAddresses } = require("./addressBook");
 
 function getBaseTypeFromPayload(p = {}) {
   return normalizeBaseType(p.base_type ?? p.BASE_TYPE);
@@ -56,24 +57,44 @@ function parseFiasAll(v) {
 }
 
 // ── Строки реестра СУВК (Мосэнергосбыт) ─────────────────────────────────────
-// Поля (СУВК v1.9 / ТЗ ФТ-14): id_regline_ext ← F81_010_NUMBER, kd_tp_client=1,
-// GUID_FIAS_HOUSE ← весь FIAS_LIST через "; ", KD_TP_NOTIFICATION (код),
+// Поля (СУВК v1.9 / ТЗ ФТ-14): по ОДНОЙ строке на каждый ФИАС из FIAS_LIST —
+// NM_AREA / NM_STREET / NM_HOUSE / NM_FLAT из Strapi `adress.all` (DaData),
+// GUID_FIAS_HOUSE — один ФИАС на строку, KD_TP_NOTIFICATION (код),
 // DT_OUTAGE_TIME_PLANNED, DT_RESTORATION_TIME_PLANNED, NM_REASON ← BRIGADE_ACTION
-// (нижний регистр), KD_ORG=2.
+// (нижний регистр), KD_ORG=2. Без ФИАСов строк нет → отправлять нечего.
 
-function composeMesRow({ code, idRegline, fiasList = [], dateOff, dateRest, reason }) {
-  const item = {
-    id_regline_ext: String(idRegline),
-    kd_tp_client: 1,
-  };
-  const fias = fiasList.join("; ");
-  if (fias) item.GUID_FIAS_HOUSE = fias;
-  item.KD_TP_NOTIFICATION = code;
-  if (dateOff) item.DT_OUTAGE_TIME_PLANNED = dateOff;
-  if (dateRest) item.DT_RESTORATION_TIME_PLANNED = dateRest;
-  if (reason) item.NM_REASON = String(reason).toLowerCase();
-  item.KD_ORG = KD_ORG;
-  return item;
+function composeMesRows({
+  code,
+  idRegline,
+  fiasList = [],
+  dateOff,
+  dateRest,
+  reason,
+  addresses = null,
+}) {
+  if (!fiasList.length) return [];
+
+  return fiasList.map((fiasId, i) => {
+    const addr = addresses?.get?.(String(fiasId).trim().toLowerCase()) || null;
+    const item = {
+      // Внутри одного реестра id_regline_ext должен быть уникален:
+      // одна ТН на несколько ФИАСов → суффикс _2, _3, …
+      id_regline_ext:
+        fiasList.length === 1 ? String(idRegline) : `${idRegline}_${i + 1}`,
+      kd_tp_client: 1,
+      NM_AREA: addr?.area || "",
+      NM_STREET: addr?.street || "",
+      NM_HOUSE: addr?.house || "",
+      NM_FLAT: addr?.flat || "",
+      GUID_FIAS_HOUSE: String(fiasId).trim(),
+      KD_TP_NOTIFICATION: code,
+    };
+    if (dateOff) item.DT_OUTAGE_TIME_PLANNED = dateOff;
+    if (dateRest) item.DT_RESTORATION_TIME_PLANNED = dateRest;
+    if (reason) item.NM_REASON = String(reason).toLowerCase();
+    item.KD_ORG = KD_ORG;
+    return item;
+  });
 }
 
 // ── Плановые: код по заполненности поля МОДУСа (ТЗ ФТ-15) ───────────────────
@@ -87,9 +108,9 @@ function pickPlannedMesCode(raw = {}) {
   return null;
 }
 
-function buildPlannedRegistryItem(raw = {}, idx = 1, { forceCode } = {}) {
+function buildPlannedRegistryItems(raw = {}, idx = 1, { forceCode, addresses } = {}) {
   const code = forceCode || pickPlannedMesCode(raw);
-  if (!code) return null;
+  if (!code) return [];
 
   // ФТ-14: код 3 → F81_060_EVENTDATETIME, код 4 → STARTDATETIME;
   // для кода 6 источник не указан — берём плановое время отключения.
@@ -103,13 +124,14 @@ function buildPlannedRegistryItem(raw = {}, idx = 1, { forceCode } = {}) {
         toIsoT(raw.REPAIRDATETIME)
       : toIsoT(raw.F81_070_RESTOR_SUPPLAYDATETIME) || toIsoT(raw.REPAIRDATETIME);
 
-  return composeMesRow({
+  return composeMesRows({
     code,
     idRegline: clean(raw.F81_010_NUMBER) || idx,
     fiasList: parseFiasAll(raw.FIAS_LIST),
     dateOff,
     dateRest,
     reason: clean(raw.BRIGADE_ACTION),
+    addresses,
   });
 }
 
@@ -124,7 +146,7 @@ function pickEmergencyMesCode(statusName = "") {
     : "1";
 }
 
-function buildEmergencyRegistryItem(raw = {}, idx = 1, { code, statusName } = {}) {
+function buildEmergencyRegistryItems(raw = {}, idx = 1, { code, statusName, addresses } = {}) {
   const c = code || pickEmergencyMesCode(statusName ?? raw.STATUS_NAME);
   const dateOff = toIsoT(raw.F81_060_EVENTDATETIME);
   const dateRest =
@@ -133,7 +155,7 @@ function buildEmergencyRegistryItem(raw = {}, idx = 1, { code, statusName } = {}
         toIsoT(raw.F81_070_RESTOR_SUPPLAYDATETIME)
       : toIsoT(raw.F81_070_RESTOR_SUPPLAYDATETIME);
 
-  return composeMesRow({
+  return composeMesRows({
     code: c,
     idRegline: clean(raw.F81_010_NUMBER) || idx,
     fiasList: parseFiasAll(raw.FIAS_LIST),
@@ -141,6 +163,7 @@ function buildEmergencyRegistryItem(raw = {}, idx = 1, { code, statusName } = {}
     dateRest,
     // NM_REASON аварийной ТН — из DAMAGE_DESCRIPTION; пусто/«null» → «Электропробой»
     reason: resolveDamageReason(raw.DAMAGE_DESCRIPTION),
+    addresses,
   });
 }
 
@@ -191,26 +214,37 @@ function tnToRaw(tn) {
   };
 }
 
-function buildRegistryItemFromMesPayload(p, idx = 1) {
+// Собирают строки реестра: один ФИАС → одна строка, адреса из Strapi `adress`.
+// Без ФИАСов возвращают [] — отправка в Мосэнергосбыт невозможна.
+async function buildRegistryItemsFromMesPayload(p, idx = 1) {
   const raw = mesPayloadToRaw(p);
-  if (getBaseTypeFromPayload(p) === 1) return buildPlannedRegistryItem(raw, idx);
-  return buildEmergencyRegistryItem(raw, idx);
+  const fiasList = parseFiasAll(raw.FIAS_LIST);
+  if (!fiasList.length) return [];
+  const addresses = await fetchMesAddresses(fiasList);
+  return getBaseTypeFromPayload(p) === 1
+    ? buildPlannedRegistryItems(raw, idx, { addresses })
+    : buildEmergencyRegistryItems(raw, idx, { addresses });
 }
 
-function buildRegistryItem(tn, idx = 1) {
+async function buildRegistryItems(tn, idx = 1) {
   const raw = tnToRaw(tn);
-  if (getBaseTypeFromTn(tn) === 1) return buildPlannedRegistryItem(raw, idx);
-  return buildEmergencyRegistryItem(raw, idx);
+  const fiasList = parseFiasAll(raw.FIAS_LIST);
+  if (!fiasList.length) return [];
+  const addresses = await fetchMesAddresses(fiasList);
+  return getBaseTypeFromTn(tn) === 1
+    ? buildPlannedRegistryItems(raw, idx, { addresses })
+    : buildEmergencyRegistryItems(raw, idx, { addresses });
 }
 
 module.exports = {
-  buildEmergencyRegistryItem,
-  buildPlannedRegistryItem,
+  buildEmergencyRegistryItems,
+  buildPlannedRegistryItems,
   buildRegistryExternalId,
-  buildRegistryItem,
-  buildRegistryItemFromMesPayload,
+  buildRegistryItems,
+  buildRegistryItemsFromMesPayload,
   getExternalIdFromPayload,
   getExternalIdFromTn,
+  parseFiasAll,
   pickEmergencyMesCode,
   pickPlannedMesCode,
 };

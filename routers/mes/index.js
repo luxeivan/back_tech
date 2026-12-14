@@ -13,8 +13,8 @@ const {
 } = require("./config");
 const {
   buildRegistryExternalId,
-  buildRegistryItem,
-  buildRegistryItemFromMesPayload,
+  buildRegistryItems,
+  buildRegistryItemsFromMesPayload,
   getExternalIdFromPayload,
   getExternalIdFromTn,
 } = require("./registryMapper");
@@ -38,7 +38,9 @@ router.post("/upload", express.json({ limit: "20mb" }), async (req, res) => {
       ? body.tns
       : [body?.tn].filter(Boolean);
     if (list.length) {
-      items = list.map((tn, i) => buildRegistryItem(tn, i + 1));
+      items = (
+        await Promise.all(list.map((tn, i) => buildRegistryItems(tn, i + 1)))
+      ).flat();
       externalId = getExternalIdFromTn(list[0]);
     }
 
@@ -55,8 +57,17 @@ router.post("/upload", express.json({ limit: "20mb" }), async (req, res) => {
         body.Guid2 ||
         body.FIAS_LIST);
     if (!items.length && looksLikeMes) {
-      items = [buildRegistryItemFromMesPayload(body, 1)];
+      items = await buildRegistryItemsFromMesPayload(body, 1);
       externalId = getExternalIdFromPayload(body);
+    }
+
+    // Без ФИАСов в Мосэнергосбыт не отправляем (решение по ТЗ).
+    if (!items.length && (list.length || looksLikeMes)) {
+      return res.status(400).json({
+        ok: false,
+        message:
+          "В ТН нет ФИАС-адресов (FIAS_LIST) — отправка в Мосэнергосбыт невозможна",
+      });
     }
 
     if (!items.length) {
