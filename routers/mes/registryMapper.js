@@ -1,6 +1,7 @@
 const { KD_ORG } = require("./config");
 const { nextSeq, peekSeq } = require("./sendCounter");
 const { clean, normalizeBaseType, toIsoT } = require("./utils");
+const { resolveDamageReason } = require("../../services/damageReason");
 
 function getBaseTypeFromPayload(p = {}) {
   return normalizeBaseType(p.base_type ?? p.BASE_TYPE);
@@ -138,7 +139,8 @@ function buildEmergencyRegistryItem(raw = {}, idx = 1, { code, statusName } = {}
     fiasList: parseFiasAll(raw.FIAS_LIST),
     dateOff,
     dateRest,
-    reason: clean(raw.REASON_OPER),
+    // NM_REASON аварийной ТН — из DAMAGE_DESCRIPTION; пусто/«null» → «Электропробой»
+    reason: resolveDamageReason(raw.DAMAGE_DESCRIPTION),
   });
 }
 
@@ -157,6 +159,7 @@ function mesPayloadToRaw(p = {}) {
     F81_290_RECOVERYDATETIME: p.F81_290_RECOVERYDATETIME || p.date_on_fact || null,
     BRIGADE_ACTION: p.BRIGADE_ACTION || p.team_action || null,
     REASON_OPER: p.REASON_OPER || null,
+    DAMAGE_DESCRIPTION: p.DAMAGE_DESCRIPTION || null,
     STATUS_NAME: p.STATUS_NAME || p.condition || null,
   };
 }
@@ -182,6 +185,8 @@ function tnToRaw(tn) {
       null,
     BRIGADE_ACTION: raw.BRIGADE_ACTION || null,
     REASON_OPER: raw.REASON_OPER || null,
+    DAMAGE_DESCRIPTION:
+      raw.DAMAGE_DESCRIPTION ?? obj.DAMAGE_DESCRIPTION ?? null,
     STATUS_NAME: obj.STATUS_NAME || raw.STATUS_NAME || null,
   };
 }

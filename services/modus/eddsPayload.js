@@ -1,4 +1,5 @@
 // Вынесено из routers/modus.js: сборка payload в ЕДДС и маппинги.
+const { resolveDamageReason } = require("../damageReason");
 
 const DISTRICT_MAP = {
   "Балашиха г.о.": "4",
@@ -276,7 +277,10 @@ function buildEddsPayload(tnLike) {
 
   const fioWork = "Оперативный дежурный САЦ";
   const fioPhone = "+74957803976";
-  const shutdownReason = "Электропробой КЛ";
+  const shutdownReason = resolveDamageReason(
+    raw.DAMAGE_DESCRIPTION,
+    obj.DAMAGE_DESCRIPTION
+  );
 
   const description = clean(obj?.description);
 

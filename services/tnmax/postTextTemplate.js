@@ -1,4 +1,5 @@
 const { buildAutoDescription, buildSzoSummaryNew } = require("../autoDescription");
+const { resolveDamageReason } = require("../damageReason");
 
 const SZO_ALL_FIELDS = [
   "CLINICS_ALL",
@@ -181,7 +182,8 @@ function buildClosePostText(
   const when = formatMskTime(
     recoveryAt || raw.F81_070_RESTOR_SUPPLAYDATETIME || raw.F81_290_RECOVERYDATETIME
   );
-  const reasonText = String(reason || raw.REASON_OPER || "").trim();
+  // Причина — из DAMAGE_DESCRIPTION (диспетчеры); пусто/«null» → «Электропробой»
+  const reasonText = resolveDamageReason(reason, raw.DAMAGE_DESCRIPTION);
 
   // Макет заказчика (уточнение 2026-10-15): каждая часть на своей строке
   const lines = [

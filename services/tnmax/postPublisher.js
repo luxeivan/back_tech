@@ -394,7 +394,7 @@ async function publishClosePost({ jwt, guid, raw, firstDescription, firstMid, fi
       firstDescription,
       // Заказчик (06.11.2026): время закрытия из F81_070; фолбэк на F81_290
       recoveryAt: raw.F81_070_RESTOR_SUPPLAYDATETIME || raw.F81_290_RECOVERYDATETIME,
-      reason: raw.REASON_OPER,
+      reason: raw.DAMAGE_DESCRIPTION,
     });
   } catch (te) {
     console.warn(`[tnmax] Шаблон закрытия не собрался (guid=${guid}):`, te?.message);
