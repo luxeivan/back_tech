@@ -388,6 +388,10 @@ function writeEddsV2CurlErrorJournal({ guid, tnNumber, target, err, stderr }) {
 
 const PLANNED_EDDS_TRANSPORT = "v1"; // "v2" вернет прямую отправку плановых в ЕДДС v2.
 const PLANNED_EDDS_SEND_PAUSED = false; // true временно поставит отправку плановых на паузу.
+// Автоотправка в МосЭнергосбыт (плановые + аварийные) отключена: уходят только в ЕДДС.
+// Ручная отправка из модалки (POST /services/mes/upload) от этого не зависит.
+const MES_AUTOSEND_DISABLED = true;
+const MES_AUTOSEND_DISABLED_REASON = "Автоотправка в МосЭнергосбыт отключена";
 const PLANNED_EDDS_PAUSE_MESSAGE =
   "Отправки временно приостановлены: не отправлено";
 
@@ -1415,7 +1419,9 @@ router.put("/", async (req, res) => {
           const mesCode = resolveEmergencyMesCode({ statusChanged, nextStatus });
           if (mesCode) {
             const stMes = islg.start(9.5, "Автоотправка в МосЭнергосбыт (авария, свитч tn-avtootpravkas)");
-            if (!tnSend("PUT", "MES")) {
+            if (MES_AUTOSEND_DISABLED) {
+              islg.skip(stMes, MES_AUTOSEND_DISABLED_REASON);
+            } else if (!tnSend("PUT", "MES")) {
               islg.skip(stMes, "TN_PUT_MES=false");
             } else {
               try {
@@ -1600,6 +1606,8 @@ router.put("/", async (req, res) => {
           });
           if (!mesCode) {
             islg.skip(stMes, "нет изменений для уведомления (код/даты прежние)");
+          } else if (MES_AUTOSEND_DISABLED) {
+            islg.skip(stMes, MES_AUTOSEND_DISABLED_REASON);
           } else if (!tnSend("PUT", "MES")) {
             islg.skip(stMes, "TN_PUT_MES=false");
           } else {
@@ -2089,7 +2097,9 @@ router.post("/", async (req, res) => {
           // Этап 5.55 — Автоотправка аварийной ТН в МосЭнергосбыт (СУВК, свитч tn-avtootpravkas)
           if (isEmergency) {
             const stMes = islg.start(5.55, "Автоотправка в МосЭнергосбыт (авария, свитч tn-avtootpravkas)");
-            if (!tnSend("POST", "MES")) {
+            if (MES_AUTOSEND_DISABLED) {
+              islg.skip(stMes, MES_AUTOSEND_DISABLED_REASON);
+            } else if (!tnSend("POST", "MES")) {
               islg.skip(stMes, "TN_POST_MES=false");
             } else {
               try {
@@ -2214,6 +2224,8 @@ router.post("/", async (req, res) => {
             const mesCode = pickPlannedMesCode(item?.data || {});
             if (!mesCode) {
               islg.skip(stMes, "нет заполненных полей (F81_060/STARTDATETIME/F81_290)");
+            } else if (MES_AUTOSEND_DISABLED) {
+              islg.skip(stMes, MES_AUTOSEND_DISABLED_REASON);
             } else if (!tnSend("POST", "MES")) {
               islg.skip(stMes, "TN_POST_MES=false");
             } else {
