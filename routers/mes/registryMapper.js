@@ -74,13 +74,10 @@ function composeMesRows({
 }) {
   if (!fiasList.length) return [];
 
-  return fiasList.map((fiasId, i) => {
+  return fiasList.map((fiasId) => {
     const addr = addresses?.get?.(String(fiasId).trim().toLowerCase()) || null;
     const item = {
-      // Внутри одного реестра id_regline_ext должен быть уникален:
-      // одна ТН на несколько ФИАСов → суффикс _2, _3, …
-      id_regline_ext:
-        fiasList.length === 1 ? String(idRegline) : `${idRegline}_${i + 1}`,
+      id_regline_ext: String(idRegline),
       kd_tp_client: 1,
       NM_AREA: addr?.area || "",
       NM_STREET: addr?.street || "",
