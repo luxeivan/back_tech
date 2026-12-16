@@ -26,7 +26,8 @@ const MES_LOGIN = process.env.MES_LOGIN;
 const MES_PASSWORD = process.env.MES_PASSWORD;
 const SYS_CONTACT = process.env.MES_SYSTEM_CONTACT || "102";
 const KD_CHANNEL = process.env.MES_CHANNEL || "3";
-const KD_ORG = process.env.MES_ORG_CODE || "2";
+// Число (не строка): СУВК принимает KD_ORG числом, несмотря на строковый пример в доках.
+const KD_ORG = Number(process.env.MES_ORG_CODE) || 2;
 const FACILITY_ID = process.env.MES_FACILITY_ID || "1";
 const CAMPAIGN_TYPE = process.env.MES_CAMPAIGN_TYPE || "SETI_NOTIC";
 const MES_REQUEST_LOG = String(process.env.MES_REQUEST_LOG || "1") !== "0";

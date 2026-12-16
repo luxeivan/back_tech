@@ -1,5 +1,6 @@
-// Выборка адресов ФИАС из Strapi-коллекции `adress` (поле `all` — ответ DaData)
-// для строк реестра Мосэнергосбыта (NM_AREA / NM_STREET / NM_HOUSE).
+// Выборка адресов ФИАС из Strapi-коллекции `tn-fias-mosenergosbyts`
+// (поля OBJ_GUID / TOWN / STREET / HOUSE / TERRUNIT) для строк реестра
+// Мосэнергосбыта (NM_AREA / NM_STREET / NM_HOUSE).
 
 const axios = require("axios");
 const { getJwt } = require("../../services/modus/strapi");
@@ -11,48 +12,31 @@ function cap(v) {
   return s ? s.charAt(0).toUpperCase() + s.slice(1) : "";
 }
 
-// data — suggestions[0].data из DaData (см. поле `all` в коллекции adress).
-function pickAddressFields(data) {
-  if (!data || typeof data !== "object") return null;
+// rec — атрибуты записи tn-fias-mosenergosbyts.
+// NM_AREA ← TOWN (населённый пункт с типами, ближе всего к старому city_with_type);
+// NM_STREET ← STREET, при пустой улице — TERRUNIT (посёлок/территория), если его
+//   нет в TOWN (не дублируем);
+// NM_HOUSE ← HOUSE: «7»/«31А» → «Дом 7»/«Дом 31А», значения с готовым префиксом
+//   («з/у 22», «уч.28») — как есть;
+// NM_FLAT ← "" — квартир в новой коллекции нет (точки потребления: дома/ТП).
+function pickAddressFields(rec) {
+  if (!rec || typeof rec !== "object") return null;
 
-  const area =
-    data.city_with_type ||
-    data.settlement_with_type ||
-    data.area_with_type ||
-    data.region_with_type ||
-    "";
+  const town = String(rec.TOWN || "").trim();
+  const terr = String(rec.TERRUNIT || "").trim();
+  const streetRaw = String(rec.STREET || "").trim();
+  const houseRaw = String(rec.HOUSE || "").trim();
 
-  // NM_STREET: улица; если её нет — посёлок/село внутри города (как «Решоткино»
-  // в примере другой компании). Посёлок = верхний уровень (нет города) — не дублируем.
-  let street = data.street || "";
-  if (!street && data.city && data.settlement && data.settlement !== data.city) {
-    street = data.settlement;
-  }
+  let street = streetRaw;
+  if (!street && terr && !town.includes(terr)) street = terr;
 
   let house = "";
-  if (data.house) {
-    house = `${cap(data.house_type_full || data.house_type || "дом")} ${data.house}`;
-    if (data.block) {
-      house += `, ${cap(data.block_type_full || data.block_type || "строение")} ${data.block}`;
-    }
+  if (houseRaw) {
+    const core = houseRaw.replace(/^(д\.?|дом)\s*/i, "").trim();
+    house = /^\d/.test(core) ? `Дом ${core}` : houseRaw;
   }
 
-  const flat = data.flat ? String(data.flat) : "";
-
-  return { area: String(area), street: String(street), house, flat };
-}
-
-function parseAllField(all) {
-  let val = all;
-  if (typeof val === "string") {
-    try {
-      val = JSON.parse(val);
-    } catch {
-      return null;
-    }
-  }
-  const suggestion = Array.isArray(val?.suggestions) ? val.suggestions[0] : null;
-  return suggestion?.data || null;
+  return { area: town, street, house, flat: "" };
 }
 
 // fiasIds → Map<lowercase fiasId, { area, street, house, flat }>
@@ -76,25 +60,37 @@ async function fetchMesAddresses(fiasIds) {
     return map;
   }
 
-  for (let i = 0; i < ids.length; i += BATCH_SIZE) {
-    const batch = ids.slice(i, i + BATCH_SIZE);
+  // OBJ_GUID в коллекции хранится верхним регистром, входные FIAS_LIST могут быть
+  // в любом — в $in кладём оба варианта, чтобы не промахнуться мимо сравнения.
+  const filterIds = Array.from(
+    new Set(ids.flatMap((id) => [id, id.toUpperCase()]))
+  );
+
+  for (let i = 0; i < filterIds.length; i += BATCH_SIZE) {
+    const batch = filterIds.slice(i, i + BATCH_SIZE);
     const params = new URLSearchParams();
-    batch.forEach((id, idx) => params.append(`filters[fiasId][$in][${idx}]`, id));
+    batch.forEach((id, idx) => params.append(`filters[OBJ_GUID][$in][${idx}]`, id));
     params.append("pagination[pageSize]", String(batch.length));
-    params.append("fields[0]", "fiasId");
-    params.append("fields[1]", "all");
+    params.append("fields[0]", "OBJ_GUID");
+    params.append("fields[1]", "TOWN");
+    params.append("fields[2]", "STREET");
+    params.append("fields[3]", "HOUSE");
+    params.append("fields[4]", "TERRUNIT");
 
     try {
-      const r = await axios.get(`${urlStrapi}/api/adress?${params.toString()}`, {
-        headers: { Authorization: `Bearer ${jwt}` },
-        timeout: 15000,
-      });
+      const r = await axios.get(
+        `${urlStrapi}/api/tn-fias-mosenergosbyts?${params.toString()}`,
+        {
+          headers: { Authorization: `Bearer ${jwt}` },
+          timeout: 15000,
+        }
+      );
       const rows = Array.isArray(r?.data?.data) ? r.data.data : [];
       for (const row of rows) {
         const attrs = row?.attributes || row;
-        const fiasId = String(attrs?.fiasId || "").trim().toLowerCase();
+        const fiasId = String(attrs?.OBJ_GUID || "").trim().toLowerCase();
         if (!fiasId) continue;
-        const fields = pickAddressFields(parseAllField(attrs?.all));
+        const fields = pickAddressFields(attrs);
         if (fields) map.set(fiasId, fields);
       }
     } catch (e) {
@@ -108,4 +104,4 @@ async function fetchMesAddresses(fiasIds) {
   return map;
 }
 
-module.exports = { fetchMesAddresses, pickAddressFields, parseAllField };
+module.exports = { fetchMesAddresses, pickAddressFields };

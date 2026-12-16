@@ -58,10 +58,12 @@ function parseFiasAll(v) {
 
 // ── Строки реестра СУВК (Мосэнергосбыт) ─────────────────────────────────────
 // Поля (СУВК v1.9 / ТЗ ФТ-14): по ОДНОЙ строке на каждый ФИАС из FIAS_LIST —
-// NM_AREA / NM_STREET / NM_HOUSE / NM_FLAT из Strapi `adress.all` (DaData),
-// GUID_FIAS_HOUSE — один ФИАС на строку, KD_TP_NOTIFICATION (код),
-// DT_OUTAGE_TIME_PLANNED, DT_RESTORATION_TIME_PLANNED, NM_REASON ← BRIGADE_ACTION
-// (нижний регистр), KD_ORG=2. Без ФИАСов строк нет → отправлять нечего.
+// NM_AREA / NM_STREET / NM_HOUSE из Strapi `tn-fias-mosenergosbyts`
+// (NM_FLAT пуст — в коллекции нет квартир), GUID_FIAS_HOUSE — один ФИАС на
+// строку в НИЖНЕМ регистре (биллинг ЛС иначе отвечает «ФИАС ЛС не найдены»),
+// KD_TP_NOTIFICATION (число), DT_OUTAGE_TIME_PLANNED, DT_RESTORATION_TIME_PLANNED,
+// NM_REASON ← BRIGADE_ACTION (нижний регистр), KD_ORG=2 (число).
+// Без ФИАСов строк нет → отправлять нечего.
 
 function composeMesRows({
   code,
@@ -83,8 +85,10 @@ function composeMesRows({
       NM_STREET: addr?.street || "",
       NM_HOUSE: addr?.house || "",
       NM_FLAT: addr?.flat || "",
-      GUID_FIAS_HOUSE: String(fiasId).trim(),
-      KD_TP_NOTIFICATION: code,
+      // Биллинг принимает ФИАС только строчными буквами.
+      GUID_FIAS_HOUSE: String(fiasId).trim().toLowerCase(),
+      // Число, не строка (пример в доках со строкой — неактуален).
+      KD_TP_NOTIFICATION: Number(code),
     };
     if (dateOff) item.DT_OUTAGE_TIME_PLANNED = dateOff;
     if (dateRest) item.DT_RESTORATION_TIME_PLANNED = dateRest;
@@ -211,8 +215,9 @@ function tnToRaw(tn) {
   };
 }
 
-// Собирают строки реестра: один ФИАС → одна строка, адреса из Strapi `adress`.
-// Без ФИАСов возвращают [] — отправка в Мосэнергосбыт невозможна.
+// Собирают строки реестра: один ФИАС → одна строка, адреса из Strapi
+// `tn-fias-mosenergosbyts`. Без ФИАСов возвращают [] — отправка в
+// Мосэнергосбыт невозможна.
 async function buildRegistryItemsFromMesPayload(p, idx = 1) {
   const raw = mesPayloadToRaw(p);
   const fiasList = parseFiasAll(raw.FIAS_LIST);

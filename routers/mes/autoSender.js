@@ -12,8 +12,8 @@ const { journalAndNotify } = require("../../services/journal");
 // «Закрытие» ТН — у плановых код 6 (отмена/окончание), у аварийных код 2.
 const MES_CLOSE_STATUSES = ["закрыта", "запитана", "удалена"];
 
-// Строки реестра для raw: один ФИАС → одна строка, адреса из Strapi `adress`.
-// Без ФИАСов → [] — отправлять в Мосэнергосбыт нечего.
+// Строки реестра для raw: один ФИАС → одна строка, адреса из Strapi
+// `tn-fias-mosenergosbyts`. Без ФИАСов → [] — отправлять в Мосэнергосбыт нечего.
 async function buildRows(raw, kind, opts = {}) {
   const fiasList = parseFiasAll(raw.FIAS_LIST);
   if (!fiasList.length) return [];
