@@ -53,6 +53,22 @@ function isTnFilialyWebhook(payload) {
 
 function isTnWebhook(payload) {
   const model = getWebhookModel(payload);
+
+  // ФИКС 16.12.2026 (старый код закомментирован ниже для отката):
+  // импорт tn-fias-mosenergosbyt шлёт entry.publish на каждую строку (~10/с),
+  // старый широкий фильтр model.includes("tn-") пускал его в общий SSE →
+  // дашборд полным рефрешем бомбил Strapi → Network Error на /pes.
+  // Коллекция нужна только для выгрузки в Мосэнергосбыт, реактивно её никто не читает.
+  // СТАРЫЙ КОД (для отката):
+  // return (
+  //   isTnFilialyWebhook(payload) ||
+  //   model.includes("teh-narusheniya") ||
+  //   model.includes("tn-")
+  // );
+  if (model.includes("tn-fias-mosenergosbyt")) {
+    return false;
+  }
+
   return (
     isTnFilialyWebhook(payload) ||
     model.includes("teh-narusheniya") ||
