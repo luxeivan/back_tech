@@ -29,6 +29,7 @@ const {
   startPressPlannedScheduler,
 } = require("./services/tnmax/pressPlannedScheduler");
 const { startPressBotPolling } = require("./services/tnmax/pressBot");
+const { startPesMaxBotPolling } = require("./services/pes/max/pesMaxBot");
 
 const webhooks = require("./routers/webhooks");
 const { sseHandler, broadcast } = require("./services/sse");
@@ -96,6 +97,7 @@ app.listen(port, () => {
   startFilialResourcesScheduler();
   startPressPlannedScheduler();
   startPressBotPolling();
+  startPesMaxBotPolling();
 });
 
 //ПРОВЕРКА123
