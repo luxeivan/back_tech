@@ -78,6 +78,11 @@ router.post("/webhook", verifyWebhookSecret, async (req, res) => {
       return res.status(400).json({ ok: false, message: "Пустой update MAX" });
     }
 
+    maxLog("webhook: входящий update", {
+      update_type: update?.update_type || null,
+      keys: Object.keys(update),
+    });
+
     res.json({ ok: true });
 
     processUpdate(update).catch((e) => {
