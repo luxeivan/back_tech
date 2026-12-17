@@ -5,7 +5,13 @@
 const axios = require("axios");
 const { getJwt } = require("../../services/modus/strapi");
 
-const BATCH_SIZE = 50;
+// У одного OBJ_GUID может быть НЕСКОЛЬКО строк (разные точки потребления на
+// одном адресе) — Strapi режет ответ по pagination[pageSize]. Раньше pageSize
+// равнялся размеру батча, и лишние дубли-строки выталкивали из ответа целые
+// GUID (адрес молча терялся). Теперь: батч из 25 GUID, pageSize=100 и догон
+// недостающих страниц, пока pageCount не исчерпан.
+const BATCH_SIZE = 25;
+const PAGE_SIZE = 100;
 
 function cap(v) {
   const s = String(v || "").trim();
@@ -68,37 +74,49 @@ async function fetchMesAddresses(fiasIds) {
 
   for (let i = 0; i < filterIds.length; i += BATCH_SIZE) {
     const batch = filterIds.slice(i, i + BATCH_SIZE);
-    const params = new URLSearchParams();
-    batch.forEach((id, idx) => params.append(`filters[OBJ_GUID][$in][${idx}]`, id));
-    params.append("pagination[pageSize]", String(batch.length));
-    params.append("fields[0]", "OBJ_GUID");
-    params.append("fields[1]", "TOWN");
-    params.append("fields[2]", "STREET");
-    params.append("fields[3]", "HOUSE");
-    params.append("fields[4]", "TERRUNIT");
+    let page = 1;
+    let pageCount = 1;
 
-    try {
-      const r = await axios.get(
-        `${urlStrapi}/api/tn-fias-mosenergosbyts?${params.toString()}`,
-        {
-          headers: { Authorization: `Bearer ${jwt}` },
-          timeout: 15000,
+    do {
+      const params = new URLSearchParams();
+      batch.forEach((id, idx) =>
+        params.append(`filters[OBJ_GUID][$in][${idx}]`, id)
+      );
+      params.append("pagination[pageSize]", String(PAGE_SIZE));
+      params.append("pagination[page]", String(page));
+      params.append("fields[0]", "OBJ_GUID");
+      params.append("fields[1]", "TOWN");
+      params.append("fields[2]", "STREET");
+      params.append("fields[3]", "HOUSE");
+      params.append("fields[4]", "TERRUNIT");
+
+      try {
+        const r = await axios.get(
+          `${urlStrapi}/api/tn-fias-mosenergosbyts?${params.toString()}`,
+          {
+            headers: { Authorization: `Bearer ${jwt}` },
+            timeout: 15000,
+          }
+        );
+        const rows = Array.isArray(r?.data?.data) ? r.data.data : [];
+        for (const row of rows) {
+          const attrs = row?.attributes || row;
+          const fiasId = String(attrs?.OBJ_GUID || "").trim().toLowerCase();
+          if (!fiasId) continue;
+          const fields = pickAddressFields(attrs);
+          if (fields) map.set(fiasId, fields);
         }
-      );
-      const rows = Array.isArray(r?.data?.data) ? r.data.data : [];
-      for (const row of rows) {
-        const attrs = row?.attributes || row;
-        const fiasId = String(attrs?.OBJ_GUID || "").trim().toLowerCase();
-        if (!fiasId) continue;
-        const fields = pickAddressFields(attrs);
-        if (fields) map.set(fiasId, fields);
+        pageCount = Number(r?.data?.meta?.pagination?.pageCount) || 1;
+      } catch (e) {
+        console.warn(
+          "[mesAddressBook] Ошибка запроса адресов:",
+          e?.response?.status || e?.message
+        );
+        pageCount = 1;
       }
-    } catch (e) {
-      console.warn(
-        "[mesAddressBook] Ошибка запроса адресов:",
-        e?.response?.status || e?.message
-      );
-    }
+
+      page += 1;
+    } while (page <= pageCount);
   }
 
   return map;
