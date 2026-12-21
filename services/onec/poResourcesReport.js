@@ -78,14 +78,18 @@ const log = (message, details) => {
   console.error(`[onec-po-resources] ${message}`, details);
 };
 
+// Канонизация имени для сопоставления «X производственное отделение» ↔ «X ПО».
+// ЛОВУШКА: /\bпо\b/ НЕ работает с кириллицей (\b считает только [A-Za-z0-9_]) —
+// «по» вырезаем фильтром слова после разбивки.
 const canonName = (value) =>
   String(value || "")
     .toLocaleLowerCase("ru-RU")
     .replace(/ё/g, "е")
     .replace(/производственное отделение/g, " ")
-    .replace(/\bпо\b/g, " ")
     .replace(/[^а-яa-z0-9]+/g, " ")
-    .replace(/\s+/g, " ")
+    .split(" ")
+    .filter((word) => word && word !== "по")
+    .join(" ")
     .trim();
 
 const isZeroGuid = (value) => !value || value === ZERO_GUID;
