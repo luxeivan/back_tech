@@ -29,11 +29,37 @@ const ZERO_GUID = "00000000-0000-0000-0000-000000000000";
 const PO_COLLECTION = "tn-pos";
 
 // --- Реестр правил по филиалам (orgKey = normalizeOrgName(Организация 1С)) ---
-// foldIntoPo: сирота (пустой Корень, без детей) → чьи числа прибавляются к группе ПО.
+// foldIntoPo: сирота (пустой Корень, без детей) → чьи числа прибавляются к группе ПО
+//             (только числа, строкой не показывается);
+// l1Only:     имена групп, которые НИКОГДА не пишутся в tn-pos, даже при совпадении
+//             имени, — считаются только на уровне 1 (филиал).
+// Будущие появления структур вне Корня в этих филиалах и в остальных НЕ требуют
+// правок: сироты по умолчанию уходят в skipped (только L1).
 const FILIAL_RULES = {
+  // Домодедовский — первые «гвозди» (21.12.2026).
   "домодедовские электрические сети": {
     foldIntoPo: [
       { orphan: "строительно-монтажный участок", into: "подольское" },
+    ],
+  },
+  // Коломенский (21.12.2026): две службы → в Воскресенское ПО; четыре имени — только L1.
+  "коломенские электрические сети": {
+    foldIntoPo: [
+      { orphan: "служба распределительных сетей напряжением 35 кв и выше", into: "воскресенское" },
+      { orphan: "служба релейной защиты и автоматики", into: "воскресенское" },
+    ],
+    l1Only: [
+      "строительно-монтажный участок",
+      "служба учета электрической энергии",
+      "служба механизации и транспорта",
+      "производственно-техническая служба",
+    ],
+  },
+  // Красногорский (21.12.2026): ОДС и СМУ → в Красногорское ПО.
+  "красногорские электрические сети": {
+    foldIntoPo: [
+      { orphan: "оперативно-диспетчерская служба", into: "красногорское" },
+      { orphan: "строительно-монтажный участок", into: "красногорское" },
     ],
   },
 };
@@ -208,6 +234,11 @@ const computePoTotals = (reports, { knownPoKeys } = {}) => {
     return key;
   };
 
+  const isL1Only = (orgKey, name) =>
+    (FILIAL_RULES[orgKey]?.l1Only || []).some(
+      (item) => canonName(item) === canonName(name),
+    );
+
   const evalGroup = (group) => {
     const anchor = group.anchor;
     const totals = groupTotals(group.rows);
@@ -246,10 +277,30 @@ const computePoTotals = (reports, { knownPoKeys } = {}) => {
         });
         return;
       }
+      if (isL1Only(group.orgKey, group.name)) {
+        skipped.push({
+          orgKey: group.orgKey,
+          name: group.name,
+          reason: "l1Only-правило филиала → только L1",
+          ...totals,
+        });
+        return;
+      }
       skipped.push({
         orgKey: group.orgKey,
         name: group.name,
         reason: "сирота без Корня → только L1",
+        ...totals,
+      });
+      return;
+    }
+
+    // Явный запрет филиала (даже при совпадении имени с tn-pos).
+    if (isL1Only(group.orgKey, group.name)) {
+      skipped.push({
+        orgKey: group.orgKey,
+        name: group.name,
+        reason: "l1Only-правило филиала → только L1",
         ...totals,
       });
       return;
