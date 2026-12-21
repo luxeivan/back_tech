@@ -27,6 +27,10 @@ const {
 
 const ZERO_GUID = "00000000-0000-0000-0000-000000000000";
 const PO_COLLECTION = "tn-pos";
+// Дашборд /dashboard-oo берёт ресурсы L2/L3 не из tn-pos, а из tn-po-okrug-links
+// (operationalDistrictsPanel.utils.js: getPoResourceMapFromLinks перекрывает tn-pos),
+// поэтому значения ПО дублируем в линки — иначе на дашборде остаются старые числа.
+const LINKS_COLLECTION = "tn-po-okrug-links";
 
 // --- Реестр правил по филиалам (orgKey = normalizeOrgName(Организация 1С)) ---
 // foldIntoPo: сирота (пустой Корень, без детей) → чьи числа прибавляются к группе ПО
@@ -460,6 +464,112 @@ const writePoTotalsToStrapi = async (poWrites, tnPosIndex, jwt) => {
   return { updated, unchanged, unmatched, failed };
 };
 
+// --- Дубликация значений ПО в tn-po-okrug-links (источник дашборда L2/L3) ---
+const relationFirst = (relation) => {
+  if (!relation) return null;
+  if (Array.isArray(relation)) return relation[0] || null;
+  if (relation.data) {
+    return relation.data.attributes
+      ? { ...relation.data.attributes, id: relation.data.id }
+      : relation.data;
+  }
+  return relation;
+};
+
+// canon-ключ ПО → все его линки (чистая функция, тестируется на выгрузке).
+const buildLinksByPoIndex = (linkRows) => {
+  const byPo = new Map();
+  (Array.isArray(linkRows) ? linkRows : []).forEach((link) => {
+    const po = relationFirst(link?.tn_po);
+    const name = String(po?.name || "");
+    if (!name || name.includes("/")) return;
+    const key = canonName(name);
+    if (!key) return;
+    if (!byPo.has(key)) byPo.set(key, []);
+    byPo.get(key).push(link);
+  });
+  return byPo;
+};
+
+const fetchLinkRows = async (jwt, baseUrl) => {
+  const rows = [];
+  let page = 1;
+  let pageCount = 1;
+  do {
+    const { data } = await axios.get(`${baseUrl}/api/${LINKS_COLLECTION}`, {
+      headers: { Authorization: `Bearer ${jwt}` },
+      params: {
+        "fields[0]": "osn_resours",
+        "fields[1]": "ovb",
+        "populate[tn_po][fields][0]": "name",
+        "pagination[page]": page,
+        "pagination[pageSize]": 100,
+      },
+      timeout: 30000,
+    });
+    rows.push(...(Array.isArray(data?.data) ? data.data : []));
+    pageCount = Number(data?.meta?.pagination?.pageCount || 1);
+    page += 1;
+  } while (page <= pageCount);
+  return rows;
+};
+
+const writePoTotalsToLinks = async (poWrites, jwt, baseUrl) => {
+  const updated = [];
+  const unchanged = [];
+  const withoutLinks = [];
+  const failed = [];
+
+  const linkRows = await fetchLinkRows(jwt, baseUrl);
+  const byPo = buildLinksByPoIndex(linkRows);
+
+  for (const write of poWrites) {
+    const links = byPo.get(write.poKey) || [];
+    if (!links.length) {
+      // Без линков дашборд откатывается на tn-pos — там значения уже есть, это не ошибка.
+      withoutLinks.push(write.poKey);
+      continue;
+    }
+
+    const nextOsn = toNumberString(write.mainResource);
+    const nextOvb = toNumberString(write.ovb);
+
+    for (const link of links) {
+      if (!link?.documentId) continue;
+      if (
+        String(link.osn_resours ?? "").trim() === nextOsn &&
+        String(link.ovb ?? "").trim() === nextOvb
+      ) {
+        unchanged.push({ poKey: write.poKey, documentId: link.documentId });
+        continue;
+      }
+      try {
+        await axios.put(
+          `${baseUrl}/api/${LINKS_COLLECTION}/${link.documentId}`,
+          { data: { osn_resours: nextOsn, ovb: nextOvb } },
+          { headers: { Authorization: `Bearer ${jwt}` }, timeout: 30000 },
+        );
+        updated.push({
+          poKey: write.poKey,
+          documentId: link.documentId,
+          osn_resours: nextOsn,
+          ovb: nextOvb,
+          previous: { osn_resours: link.osn_resours, ovb: link.ovb },
+        });
+      } catch (error) {
+        failed.push({
+          poKey: write.poKey,
+          documentId: link.documentId,
+          error: error?.response?.data || error?.message,
+        });
+        log(`Strapi PUT ${LINKS_COLLECTION} ${write.poKey}: ошибка`, error?.message);
+      }
+    }
+  }
+
+  return { updated, unchanged, withoutLinks, failed, total: linkRows.length };
+};
+
 // --- Синхронизация (обе базы ЗУП → расчёт → Strapi) ---
 let poSyncInFlight = null;
 let lastPoResult = null;
@@ -528,9 +638,13 @@ const syncPoResourcesFrom1C = async ({ reason = "manual" } = {}) => {
     const { reports, baseResults } = await fetchAllReports();
     const { poWrites, skipped, folds } = computePoTotals(reports, { knownPoKeys });
     const writeResult = await writePoTotalsToStrapi(poWrites, tnPosIndex, jwt);
+    const linksResult = await writePoTotalsToLinks(poWrites, jwt, baseUrl);
 
     lastPoResult = {
-      ok: writeResult.failed.length === 0 && writeResult.unmatched.length === 0,
+      ok:
+        writeResult.failed.length === 0 &&
+        writeResult.unmatched.length === 0 &&
+        linksResult.failed.length === 0,
       reason,
       calculatedAt: new Date().toISOString(),
       ms: Date.now() - startedAt,
@@ -539,10 +653,11 @@ const syncPoResourcesFrom1C = async ({ reason = "manual" } = {}) => {
       folds,
       skipped,
       strapi: writeResult,
+      links: linksResult,
     };
 
     log(
-      `Готово: ПО-групп=${poWrites.length}, обновлено=${writeResult.updated.length}, без изменений=${writeResult.unchanged.length}, без строки tn-pos=${writeResult.unmatched.length}, ошибок=${writeResult.failed.length}, fold=${folds.length}, skipped=${skipped.length}, ${lastPoResult.ms} мс`,
+      `Готово: ПО-групп=${poWrites.length}, tn-pos обновлено=${writeResult.updated.length}, линков обновлено=${linksResult.updated.length}, линков без ПО=${linksResult.withoutLinks.length}, ошибок=${writeResult.failed.length + linksResult.failed.length}, fold=${folds.length}, skipped=${skipped.length}, ${lastPoResult.ms} мс`,
     );
     return lastPoResult;
   })();
@@ -583,6 +698,7 @@ module.exports = {
   canonName,
   parseReportRows,
   computePoTotals,
+  buildLinksByPoIndex,
   syncPoResourcesFrom1C,
   getLastPoSyncResult,
   startPoResourcesScheduler,
