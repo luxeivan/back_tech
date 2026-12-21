@@ -26,6 +26,9 @@ const {
   startFilialResourcesScheduler,
 } = require("./services/onec/resourceReport");
 const {
+  startPoResourcesScheduler,
+} = require("./services/onec/poResourcesReport");
+const {
   startPressPlannedScheduler,
 } = require("./services/tnmax/pressPlannedScheduler");
 const { startPressBotPolling } = require("./services/tnmax/pressBot");
@@ -95,6 +98,7 @@ app.listen(port, () => {
   console.log("[pes-max-bot] MAX работает через webhook");
   startOperationalDashboardStatsScheduler();
   startFilialResourcesScheduler();
+  startPoResourcesScheduler();
   startPressPlannedScheduler();
   startPressBotPolling();
   startPesMaxBotPolling();

@@ -1,0 +1,534 @@
+// Уровень 2 дашборда (ПО) из отчёта 1С «РесурсыДляВыполненияАВР.Плоская» → Strapi tn-pos.
+// Осн.ресурс/ОВБ по группам ПО; уровень 1 (филиал) считает resourceReport и НЕ трогается,
+// уровень 3 (округа) из 1С не заполняется вовсе.
+//
+// Правила свода (юзер 21.12.2026, «гвоздями по указанию») живут в FILIAL_RULES —
+// пофилиальный реестр: новое правило филиала = дописать запись, ядро не менять:
+//   - «Строительно-монтажный участок» без Корня в Домодедовском → числами в «Подольское ПО»
+//     (строкой не показывается);
+//   - службы-корни / любые структуры без Корня (в т.ч. «служба механизации и транспорта»)
+//     → считаются ТОЛЬКО на уровне 1, в уровень 2 не попадают: группа пишется в tn-pos
+//     только при совпадении имени с реальной строкой tn-pos, иначе — skipped (L1-only);
+//   - новые сироты впредь получают то же поведение автоматически.
+
+const axios = require("axios");
+require("dotenv").config();
+const { getJwt } = require("../modus/strapi");
+const {
+  ORG_TO_STRAPI_FILIAL,
+  OSN_RESOURCE_COLUMNS,
+  OVB_COLUMN,
+  normalizeOrgName,
+  parseCellValue,
+  pivotReportCells,
+  fetchReportFromBase,
+  getMsUntilNextSync,
+} = require("./resourceReport");
+
+const ZERO_GUID = "00000000-0000-0000-0000-000000000000";
+const PO_COLLECTION = "tn-pos";
+
+// --- Реестр правил по филиалам (orgKey = normalizeOrgName(Организация 1С)) ---
+// foldIntoPo: сирота (пустой Корень, без детей) → чьи числа прибавляются к группе ПО.
+const FILIAL_RULES = {
+  "домодедовские электрические сети": {
+    foldIntoPo: [
+      { orphan: "строительно-монтажный участок", into: "подольское" },
+    ],
+  },
+};
+
+// Канон-ключи tn-pos, к которым тянется имя группы из 1С (варианты/опечатки в Strapi).
+const PO_KEY_ALIASES = {
+  "долгопрудненское": "долгопруднинское",
+  "талдомский сетевой участок": "талдомский участок",
+};
+
+const log = (message, details) => {
+  if (details === undefined) {
+    console.error(`[onec-po-resources] ${message}`);
+    return;
+  }
+  console.error(`[onec-po-resources] ${message}`, details);
+};
+
+const canonName = (value) =>
+  String(value || "")
+    .toLocaleLowerCase("ru-RU")
+    .replace(/ё/g, "е")
+    .replace(/производственное отделение/g, " ")
+    .replace(/\bпо\b/g, " ")
+    .replace(/[^а-яa-z0-9]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const isZeroGuid = (value) => !value || value === ZERO_GUID;
+
+// --- Парсинг отчёта → плоские строки с именованными полями ---
+const parseReportRows = (report) => {
+  const { columnByIndex, rows } = pivotReportCells(report);
+  const columnByTitle = new Map(
+    [...columnByIndex.entries()].map(([index, title]) => [title, index]),
+  );
+
+  const requiredTitles = [
+    "Организация",
+    "Корень",
+    "УИНК",
+    "Подразделение",
+    "УИНП",
+    OVB_COLUMN,
+    ...OSN_RESOURCE_COLUMNS,
+  ];
+  const missing = requiredTitles.filter((title) => !columnByTitle.has(title));
+  if (missing.length) {
+    throw new Error(`В шапке отчёта нет колонок: ${missing.join(", ")}`);
+  }
+
+  const parsed = [];
+  rows.forEach((cells) => {
+    const org = String(cells.get(columnByTitle.get("Организация")) || "").trim();
+    if (!org) return;
+    const orgKey = normalizeOrgName(org);
+    if (!ORG_TO_STRAPI_FILIAL[orgKey]) return;
+
+    let osn = 0;
+    OSN_RESOURCE_COLUMNS.forEach((title) => {
+      osn += parseCellValue(cells.get(columnByTitle.get(title)));
+    });
+
+    parsed.push({
+      org,
+      orgKey,
+      koren: String(cells.get(columnByTitle.get("Корень")) || "").trim(),
+      uink: String(cells.get(columnByTitle.get("УИНК")) || "").trim(),
+      uinp: String(cells.get(columnByTitle.get("УИНП")) || "").trim(),
+      name: String(cells.get(columnByTitle.get("Подразделение")) || "").trim(),
+      osn,
+      ovb: parseCellValue(cells.get(columnByTitle.get(OVB_COLUMN))),
+    });
+  });
+  return parsed;
+};
+
+// --- Группировка: родитель по УИНП==УИНК ребёнка; иначе синтетическая группа по Корню ---
+const buildGroups = (rows) => {
+  const byUinp = new Map();
+  rows.forEach((row) => {
+    if (!isZeroGuid(row.uinp) && !byUinp.has(row.uinp)) byUinp.set(row.uinp, row);
+  });
+
+  const parentOf = (row) => {
+    if (isZeroGuid(row.uink)) return null;
+    const parent = byUinp.get(row.uink);
+    return parent && parent !== row && parent.orgKey === row.orgKey ? parent : null;
+  };
+
+  const topAncestor = (row) => {
+    let current = row;
+    let guard = 0;
+    for (;;) {
+      const parent = parentOf(current);
+      if (!parent || guard++ > 50) return current;
+      current = parent;
+    }
+  };
+
+  const childrenByParent = new Map();
+  rows.forEach((row) => {
+    const parent = parentOf(row);
+    if (!parent) return;
+    if (!childrenByParent.has(parent)) childrenByParent.set(parent, []);
+    childrenByParent.get(parent).push(row);
+  });
+
+  const groups = new Map();
+  rows.forEach((row) => {
+    const ancestor = topAncestor(row);
+    const key = ancestor.koren
+      ? `K:${row.orgKey}:${ancestor.koren}`
+      : `P:${row.orgKey}:${ancestor.uinp || ancestor.name}`;
+    if (!groups.has(key)) {
+      groups.set(key, {
+        key,
+        orgKey: row.orgKey,
+        anchor: ancestor,
+        name: ancestor.koren || ancestor.name,
+        rows: [],
+      });
+    }
+    groups.get(key).rows.push(row);
+  });
+
+  return { groups: [...groups.values()], childrenByParent };
+};
+
+const collectSubtree = (root, childrenByParent) => {
+  const out = [];
+  const walk = (node) => {
+    out.push(node);
+    (childrenByParent.get(node) || []).forEach(walk);
+  };
+  walk(root);
+  return out;
+};
+
+const groupTotals = (rows) =>
+  rows.reduce(
+    (acc, row) => ({ osn: acc.osn + row.osn, ovb: acc.ovb + row.ovb }),
+    { osn: 0, ovb: 0 },
+  );
+
+// --- Расчёт итогов уровня 2 (чистая функция; knownPoKeys — canon-ключи реальных tn-pos) ---
+const computePoTotals = (reports, { knownPoKeys } = {}) => {
+  const rows = reports.flatMap(parseReportRows);
+  const { groups, childrenByParent } = buildGroups(rows);
+
+  const byPoKey = new Map(); // canonKey tn-pos → { osn, ovb, sources[] }
+  const skipped = [];
+  const folds = [];
+  const pendingFolds = [];
+
+  const addToPo = (poKey, totals, source, orgKey) => {
+    const current = byPoKey.get(poKey) || { osn: 0, ovb: 0, sources: [] };
+    if (current.sources.length && !current.sources.some((s) => s.startsWith(`${orgKey} /`))) {
+      log(`ПО-ключ «${poKey}» получен из двух филиалов — суммирую`, source);
+    }
+    current.osn += totals.osn;
+    current.ovb += totals.ovb;
+    current.sources.push(source);
+    byPoKey.set(poKey, current);
+  };
+
+  const resolvePoKey = (groupName) => {
+    const canon = canonName(groupName);
+    if (!canon) return null;
+    const key = PO_KEY_ALIASES[canon] || canon;
+    if (knownPoKeys && !knownPoKeys.has(key)) return null;
+    return key;
+  };
+
+  const evalGroup = (group) => {
+    const anchor = group.anchor;
+    const totals = groupTotals(group.rows);
+    const children = childrenByParent.get(anchor) || [];
+    const isLoneOrphan = !anchor.koren && children.length === 0;
+
+    // Сирота (пустой Корень, без детей): fold-правило филиала или L1-only.
+    if (isLoneOrphan) {
+      const rules = FILIAL_RULES[group.orgKey];
+      const fold = (rules?.foldIntoPo || []).find(
+        (item) => canonName(item.orphan) === canonName(group.name),
+      );
+      if (fold) {
+        const targetKey = resolvePoKey(fold.into);
+        if (targetKey) {
+          folds.push({
+            orgKey: group.orgKey,
+            orphan: group.name,
+            into: fold.into,
+            osn: totals.osn,
+            ovb: totals.ovb,
+          });
+          pendingFolds.push({
+            targetKey,
+            totals,
+            orgKey: group.orgKey,
+            source: `${group.orgKey} / ${group.name} (fold→${fold.into})`,
+          });
+          return;
+        }
+        skipped.push({
+          orgKey: group.orgKey,
+          name: group.name,
+          reason: `fold-цель «${fold.into}» не найдена`,
+          ...totals,
+        });
+        return;
+      }
+      skipped.push({
+        orgKey: group.orgKey,
+        name: group.name,
+        reason: "сирота без Корня → только L1",
+        ...totals,
+      });
+      return;
+    }
+
+    const poKey = resolvePoKey(group.name);
+    if (poKey) {
+      addToPo(poKey, totals, `${group.orgKey} / ${group.name}`, group.orgKey);
+      return;
+    }
+
+    // Имя группы не совпало с tn-pos (службы-корни, ПУ и т.п.):
+    // родитель-сирота с детьми → пробуем детей как отдельные единицы
+    // (ПУ → его ПО-дети); детские подразделения при несовпадении — L1-only.
+    if (children.length > 0) {
+      if (anchor.osn || anchor.ovb) {
+        skipped.push({
+          orgKey: group.orgKey,
+          name: group.name,
+          reason: "имя узла не совпало с tn-pos → только L1 (свое значение узла)",
+          osn: anchor.osn,
+          ovb: anchor.ovb,
+        });
+      }
+      children.forEach((child) => {
+        evalGroup({
+          key: `child:${child.uinp}`,
+          orgKey: group.orgKey,
+          anchor: child,
+          // у детей ПУ-родителя Корень = имя ПУ, резолвить надо по Подразделению
+          name: child.name || child.koren,
+          rows: collectSubtree(child, childrenByParent),
+        });
+      });
+      return;
+    }
+
+    skipped.push({
+      orgKey: group.orgKey,
+      name: group.name,
+      reason: "нет строки tn-pos → только L1",
+      ...totals,
+    });
+  };
+
+  groups.forEach(evalGroup);
+
+  // Fold-правила: сирота → целевая группа ПО (только числа, строки нет).
+  pendingFolds.forEach((fold) => {
+    const target = byPoKey.get(fold.targetKey);
+    if (!target) {
+      skipped.push({
+        orgKey: fold.orgKey,
+        name: fold.source,
+        reason: `fold-цель «${fold.targetKey}» не найдена среди групп ПО`,
+        ...fold.totals,
+      });
+      return;
+    }
+    target.osn += fold.totals.osn;
+    target.ovb += fold.totals.ovb;
+    target.sources.push(fold.source);
+  });
+
+  const poWrites = [...byPoKey.entries()]
+    .map(([poKey, value]) => ({
+      poKey,
+      mainResource: value.osn,
+      ovb: value.ovb,
+      sources: value.sources,
+    }))
+    .sort((a, b) => a.poKey.localeCompare(b.poKey, "ru"));
+
+  return { poWrites, skipped, folds, rowCount: rows.length };
+};
+
+// --- Strapi: чтение tn-pos и PUT изменений ---
+const buildTnPosIndex = async (jwt, baseUrl) => {
+  const response = await axios.get(`${baseUrl}/api/${PO_COLLECTION}`, {
+    headers: { Authorization: `Bearer ${jwt}` },
+    params: {
+      "pagination[pageSize]": 100,
+      "fields[0]": "name",
+      "fields[1]": "documentId",
+      "fields[2]": "osn_resours",
+      "fields[3]": "ovb",
+    },
+    timeout: 30000,
+  });
+
+  const rows = Array.isArray(response?.data?.data) ? response.data.data : [];
+  const index = new Map();
+  rows.forEach((row) => {
+    const name = String(row?.name || "");
+    if (name.includes("/")) return; // комбо-строки («A ПО/Б ПО/В ПО») не трогаем
+    const key = canonName(name);
+    if (!key) return;
+    if (index.has(key)) {
+      log(`Дубль canon-ключа tn-pos «${key}» (${name}) — оставляю первый`);
+      return;
+    }
+    index.set(key, row);
+  });
+  return index;
+};
+
+const toNumberString = (value) => String(Math.round(Number(value) || 0));
+
+const writePoTotalsToStrapi = async (poWrites, tnPosIndex, jwt) => {
+  const updated = [];
+  const unchanged = [];
+  const unmatched = [];
+  const failed = [];
+
+  const baseUrl = String(process.env.URL_STRAPI || "").replace(/\/$/, "");
+
+  for (const write of poWrites) {
+    const row = tnPosIndex.get(write.poKey);
+    if (!row?.documentId) {
+      unmatched.push({ poKey: write.poKey, reason: "нет строки tn-pos" });
+      continue;
+    }
+
+    const nextOsn = toNumberString(write.mainResource);
+    const nextOvb = toNumberString(write.ovb);
+    if (
+      String(row.osn_resours ?? "").trim() === nextOsn &&
+      String(row.ovb ?? "").trim() === nextOvb
+    ) {
+      unchanged.push({ name: row.name, osn_resours: nextOsn, ovb: nextOvb });
+      continue;
+    }
+
+    try {
+      await axios.put(
+        `${baseUrl}/api/${PO_COLLECTION}/${row.documentId}`,
+        { data: { osn_resours: nextOsn, ovb: nextOvb } },
+        { headers: { Authorization: `Bearer ${jwt}` }, timeout: 30000 },
+      );
+      updated.push({
+        name: row.name,
+        osn_resours: nextOsn,
+        ovb: nextOvb,
+        previous: { osn_resours: row.osn_resours, ovb: row.ovb },
+        sources: write.sources,
+      });
+    } catch (error) {
+      failed.push({ name: row.name, error: error?.response?.data || error?.message });
+      log(`Strapi PUT tn-pos ${row.name}: ошибка`, error?.message);
+    }
+  }
+
+  return { updated, unchanged, unmatched, failed };
+};
+
+// --- Синхронизация (обе базы ЗУП → расчёт → Strapi) ---
+let poSyncInFlight = null;
+let lastPoResult = null;
+
+const fetchAllReports = async () => {
+  const login = process.env.SERVER_1C_LOGIN || "obmen_dashbord_tn";
+  const password = process.env.SERVER_1C_PASSWORD || "";
+  const bases = [
+    { name: "ЗУП1", url: process.env.SERVER_1C_ZUP1_URL },
+    { name: "ЗУП2", url: process.env.SERVER_1C_ZUP2_URL },
+  ];
+
+  const reports = [];
+  const baseResults = [];
+  for (const base of bases) {
+    if (!base.url) {
+      log(`${base.name}: URL не задан — пропускаю`);
+      baseResults.push({ base: base.name, ok: false, error: "URL не задан" });
+      continue;
+    }
+    try {
+      const report = await fetchReportFromBase({ url: base.url, login, password });
+      reports.push(report);
+      baseResults.push({
+        base: base.name,
+        ok: true,
+        rows: Number(report?.КоличествоСтрок || 0),
+        generatedAt: report?.ДатаФормирования || null,
+      });
+      log(`${base.name}: ok, строк=${report?.КоличествоСтрок}`);
+    } catch (error) {
+      const message =
+        error?.response?.data?.slice?.(0, 200) || error?.message || "unknown error";
+      log(`${base.name}: ошибка — ${message}`);
+      baseResults.push({ base: base.name, ok: false, error: message });
+    }
+  }
+
+  if (!reports.length) {
+    const detail = baseResults
+      .map((item) => `${item.base}: ${item.error || "нет данных"}`)
+      .join("; ");
+    throw new Error(`Нет данных ни из одной базы 1С. ${detail}`);
+  }
+  return { reports, baseResults };
+};
+
+const syncPoResourcesFrom1C = async ({ reason = "manual" } = {}) => {
+  if (poSyncInFlight) {
+    log(`Синхронизация ПО уже идёт, подключаюсь (${reason})`);
+    return poSyncInFlight;
+  }
+
+  poSyncInFlight = (async () => {
+    const startedAt = Date.now();
+    log(`Старт синхронизации ПО, причина: ${reason}`);
+
+    const jwt = await getJwt();
+    if (!jwt) throw new Error("Не удалось получить JWT Strapi");
+    const baseUrl = String(process.env.URL_STRAPI || "").replace(/\/$/, "");
+    if (!baseUrl) throw new Error("URL_STRAPI не задан");
+
+    const tnPosIndex = await buildTnPosIndex(jwt, baseUrl);
+    const knownPoKeys = new Set(tnPosIndex.keys());
+
+    const { reports, baseResults } = await fetchAllReports();
+    const { poWrites, skipped, folds } = computePoTotals(reports, { knownPoKeys });
+    const writeResult = await writePoTotalsToStrapi(poWrites, tnPosIndex, jwt);
+
+    lastPoResult = {
+      ok: writeResult.failed.length === 0 && writeResult.unmatched.length === 0,
+      reason,
+      calculatedAt: new Date().toISOString(),
+      ms: Date.now() - startedAt,
+      bases: baseResults,
+      computed: poWrites.length,
+      folds,
+      skipped,
+      strapi: writeResult,
+    };
+
+    log(
+      `Готово: ПО-групп=${poWrites.length}, обновлено=${writeResult.updated.length}, без изменений=${writeResult.unchanged.length}, без строки tn-pos=${writeResult.unmatched.length}, ошибок=${writeResult.failed.length}, fold=${folds.length}, skipped=${skipped.length}, ${lastPoResult.ms} мс`,
+    );
+    return lastPoResult;
+  })();
+
+  try {
+    return await poSyncInFlight;
+  } finally {
+    poSyncInFlight = null;
+  }
+};
+
+const getLastPoSyncResult = () => lastPoResult;
+
+// --- Планировщик: те же окна, что и L1 (09/11/13 МСК) ---
+let poRefreshTimer = null;
+
+const scheduleNextPoSync = () => {
+  const delayMs = getMsUntilNextSync();
+  poRefreshTimer = setTimeout(() => {
+    syncPoResourcesFrom1C({ reason: "schedule" })
+      .catch((error) => log("Ошибка плановой синхронизации ПО", error?.message))
+      .finally(scheduleNextPoSync);
+  }, delayMs);
+};
+
+const startPoResourcesScheduler = () => {
+  if (poRefreshTimer) return;
+  log("Планировщик ресурсов ПО 1С: окна 09/11/13 МСК (плюс один прогон при старте)");
+  syncPoResourcesFrom1C({ reason: "startup" }).catch((error) =>
+    log("Ошибка стартовой синхронизации ПО", error?.message),
+  );
+  scheduleNextPoSync();
+};
+
+module.exports = {
+  FILIAL_RULES,
+  PO_KEY_ALIASES,
+  canonName,
+  parseReportRows,
+  computePoTotals,
+  syncPoResourcesFrom1C,
+  getLastPoSyncResult,
+  startPoResourcesScheduler,
+};
