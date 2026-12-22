@@ -33,10 +33,13 @@ const PO_COLLECTION = "tn-pos";
 const LINKS_COLLECTION = "tn-po-okrug-links";
 
 // --- Реестр правил по филиалам (orgKey = normalizeOrgName(Организация 1С)) ---
-// foldIntoPo: сирота (пустой Корень, без детей) → чьи числа прибавляются к группе ПО
-//             (только числа, строкой не показывается);
+// foldIntoPo: значение узла с именем orphan → числа прибавляются к группе ПО
+//             (только числа, строкой не показывается). Работает и для сирот, и для
+//             узлов-родителей: складывается СВОЕ значение узла (за вычетом детей),
+//             дети обрабатываются отдельно — ПУ-дети («X производственное отделение»)
+//             резолвятся в свои ПО и НЕ съедаются fold'ом;
 // l1Only:     имена групп, которые НИКОГДА не пишутся в tn-pos, даже при совпадении
-//             имени, — считаются только на уровне 1 (филиал).
+//             имени, — поддерево целиком считается только на уровне 1 (филиал).
 // Будущие появления структур вне Корня в этих филиалах и в остальных НЕ требуют
 // правок: сироты по умолчанию уходят в skipped (только L1).
 const FILIAL_RULES = {
@@ -64,6 +67,61 @@ const FILIAL_RULES = {
     foldIntoPo: [
       { orphan: "оперативно-диспетчерская служба", into: "красногорское" },
       { orphan: "строительно-монтажный участок", into: "красногорское" },
+    ],
+  },
+  // Мытищинский (22.12.2026): СМУ и ОДС → в Мытищинское ПО;
+  // учет/мех/АХО — только L1 (у учета и мех есть УИНК-дети — уходят в L1 вместе с узлом).
+  "мытищинские электрические сети": {
+    foldIntoPo: [
+      { orphan: "строительно-монтажный участок", into: "мытищинское" },
+      { orphan: "оперативно-диспетчерская служба", into: "мытищинское" },
+    ],
+    l1Only: [
+      "служба учета электрической энергии",
+      "служба механизации и транспорта",
+      "административно-хозяйственный отдел",
+    ],
+  },
+  // Одинцовский (22.12.2026): наружное освещение и АВС → в Одинцовское ПО;
+  // ОХО и служба изоляции → в Наро-Фоминское ПО; ПУ (свой узел 1) → в Голицынское ПО,
+  // его ПО-дети (Краснознаменское/Голицынское производственные отделения) идут своим ходом;
+  // СМУ/мех/ОДС/учет — только L1.
+  "одинцовские электрические сети": {
+    foldIntoPo: [
+      { orphan: "служба по эксплуатации и ремонту наружного освещения", into: "одинцовское" },
+      { orphan: "аварийно-восстановительная служба", into: "одинцовское" },
+      { orphan: "отдел хозяйственного обслуживания", into: "наро-фоминское" },
+      { orphan: "служба изоляции и защиты от перенапряжений", into: "наро-фоминское" },
+      { orphan: "голицынское производственное управление", into: "голицынское" },
+    ],
+    l1Only: [
+      "строительно-монтажный участок",
+      "служба механизации и транспорта",
+      "оперативно-диспетчерская служба",
+      "служба учета электрической энергии",
+    ],
+  },
+  // Орехово-Зуевский (22.12.2026): ПО в филиале нет — всё только на уровне филиала.
+  // Дефолт сирот и так ведёт в L1; явный список — на случай будущих совпадений с tn-pos.
+  "орехово-зуевский филиал": {
+    l1Only: [
+      "административно-хозяйственный отдел",
+      "служба механизации и транспорта",
+      "оперативно-диспетчерская служба",
+      "служба учета электрической энергии",
+      "служба технического обслуживания и ремонтов воздушных линий электропередачи",
+      "служба по техническому обслуживанию и ремонту кабельных линий электропередачи и оборудования подстанций электрических сетей",
+    ],
+  },
+  // Тот же филиал, второй orgKey (название организации с АО в 1С).
+  "орехово-зуевский филиал ао \"мособлэнерго\"": {
+    l1Only: [
+      "административно-хозяйственный отдел",
+      "служба механизации и транспорта",
+      "оперативно-диспетчерская служба",
+      "служба учета электрической энергии",
+      "служба технического обслуживания и ремонтов воздушных линий электропередачи",
+      "служба по техническому обслуживанию и ремонту кабельных линий электропередачи и оборудования подстанций электрических сетей",
     ],
   },
 };
@@ -253,38 +311,58 @@ const computePoTotals = (reports, { knownPoKeys } = {}) => {
     const children = childrenByParent.get(anchor) || [];
     const isLoneOrphan = !anchor.koren && children.length === 0;
 
-    // Сирота (пустой Корень, без детей): fold-правило филиала или L1-only.
-    if (isLoneOrphan) {
-      const rules = FILIAL_RULES[group.orgKey];
-      const fold = (rules?.foldIntoPo || []).find(
-        (item) => canonName(item.orphan) === canonName(group.name),
-      );
-      if (fold) {
-        const targetKey = resolvePoKey(fold.into);
-        if (targetKey) {
-          folds.push({
-            orgKey: group.orgKey,
-            orphan: group.name,
-            into: fold.into,
-            osn: totals.osn,
-            ovb: totals.ovb,
-          });
-          pendingFolds.push({
-            targetKey,
-            totals,
-            orgKey: group.orgKey,
-            source: `${group.orgKey} / ${group.name} (fold→${fold.into})`,
-          });
-          return;
-        }
+    // Fold-правило филиала (любой узел с именем из списка, не только сирота):
+    // в ПО уходит СВОЕ значение группы (за вычетом поддеревьев детей),
+    // дети обрабатываются отдельно — ПУ-дети резолвятся в свои ПО.
+    const rules = FILIAL_RULES[group.orgKey];
+    const fold = (rules?.foldIntoPo || []).find(
+      (item) => canonName(item.orphan) === canonName(group.name),
+    );
+    if (fold) {
+      const foldTotals = { osn: totals.osn, ovb: totals.ovb };
+      children.forEach((child) => {
+        const childTotals = groupTotals(collectSubtree(child, childrenByParent));
+        foldTotals.osn -= childTotals.osn;
+        foldTotals.ovb -= childTotals.ovb;
+      });
+      const targetKey = resolvePoKey(fold.into);
+      if (targetKey) {
+        folds.push({
+          orgKey: group.orgKey,
+          orphan: group.name,
+          into: fold.into,
+          osn: foldTotals.osn,
+          ovb: foldTotals.ovb,
+        });
+        pendingFolds.push({
+          targetKey,
+          totals: foldTotals,
+          orgKey: group.orgKey,
+          source: `${group.orgKey} / ${group.name} (fold→${fold.into})`,
+        });
+      } else {
         skipped.push({
           orgKey: group.orgKey,
           name: group.name,
           reason: `fold-цель «${fold.into}» не найдена`,
-          ...totals,
+          ...foldTotals,
         });
-        return;
       }
+      children.forEach((child) => {
+        evalGroup({
+          key: `child:${child.uinp}`,
+          orgKey: group.orgKey,
+          anchor: child,
+          // у детей узла-родителя Корень = имя родителя, резолвить по Подразделению
+          name: child.name || child.koren,
+          rows: collectSubtree(child, childrenByParent),
+        });
+      });
+      return;
+    }
+
+    // Сирота (пустой Корень, без детей): L1-only или дефолт «только L1».
+    if (isLoneOrphan) {
       if (isL1Only(group.orgKey, group.name)) {
         skipped.push({
           orgKey: group.orgKey,
@@ -303,7 +381,7 @@ const computePoTotals = (reports, { knownPoKeys } = {}) => {
       return;
     }
 
-    // Явный запрет филиала (даже при совпадении имени с tn-pos).
+    // Явный запрет филиала (даже при совпадении имени с tn-pos) — поддерево целиком.
     if (isL1Only(group.orgKey, group.name)) {
       skipped.push({
         orgKey: group.orgKey,
@@ -320,7 +398,7 @@ const computePoTotals = (reports, { knownPoKeys } = {}) => {
       return;
     }
 
-    // Имя группы не совпало с tn-pos (службы-корни, ПУ и т.п.):
+    // Имя группы не совпало с tn-pos (службы-корни, ПУ без fold-правила и т.п.):
     // родитель-сирота с детьми → пробуем детей как отдельные единицы
     // (ПУ → его ПО-дети); детские подразделения при несовпадении — L1-only.
     if (children.length > 0) {
@@ -356,7 +434,7 @@ const computePoTotals = (reports, { knownPoKeys } = {}) => {
 
   groups.forEach(evalGroup);
 
-  // Fold-правила: сирота → целевая группа ПО (только числа, строки нет).
+  // Fold-правила: значение узла → целевая группа ПО (только числа, строки нет).
   pendingFolds.forEach((fold) => {
     const target = byPoKey.get(fold.targetKey);
     if (!target) {
