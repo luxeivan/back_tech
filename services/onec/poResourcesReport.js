@@ -9,7 +9,9 @@
 //   - службы-корни / любые структуры без Корня (в т.ч. «служба механизации и транспорта»)
 //     → считаются ТОЛЬКО на уровне 1, в уровень 2 не попадают: группа пишется в tn-pos
 //     только при совпадении имени с реальной строкой tn-pos, иначе — skipped (L1-only);
-//   - новые сироты впредь получают то же поведение автоматически.
+//   - новые сироты впредь получают то же поведение автоматически;
+//   - линки-фантомы (округ без tn_po) по L1_LINK_RULES получают числа уровня 1
+//     соответствующего филиала — см. writePoTotalsToLinks.
 
 const axios = require("axios");
 require("dotenv").config();
@@ -628,6 +630,7 @@ const fetchLinkRows = async (jwt, baseUrl) => {
         "fields[0]": "osn_resours",
         "fields[1]": "ovb",
         "populate[tn_po][fields][0]": "name",
+        "populate[tn_okrug][fields][0]": "name",
         "pagination[page]": page,
         "pagination[pageSize]": 100,
       },
@@ -640,11 +643,21 @@ const fetchLinkRows = async (jwt, baseUrl) => {
   return rows;
 };
 
-const writePoTotalsToLinks = async (poWrites, jwt, baseUrl) => {
+// Линки-фантомы: округ без привязанного tn_po (ПО удалено/не существует).
+// Дашборд подставляет имя ПО из округа и берёт числа из линка — без правила
+// там остаются замороженные значения (октябрьские 24/7 у «Орехово-Зуево»).
+// Правило: каждый синк писать в такой линк значения уровня 1 (филиала).
+// okrug — canonName имени округа; применяется только к линкам без tn_po.
+const L1_LINK_RULES = [
+  { okrug: "орехово зуево", filial: "Орехово-Зуевский филиал" },
+];
+
+const writePoTotalsToLinks = async (poWrites, jwt, baseUrl, filialTotals = new Map()) => {
   const updated = [];
   const unchanged = [];
   const withoutLinks = [];
   const failed = [];
+  const l1Links = { updated: [], unchanged: [], failed: [] };
 
   const linkRows = await fetchLinkRows(jwt, baseUrl);
   const byPo = buildLinksByPoIndex(linkRows);
@@ -693,7 +706,56 @@ const writePoTotalsToLinks = async (poWrites, jwt, baseUrl) => {
     }
   }
 
-  return { updated, unchanged, withoutLinks, failed, total: linkRows.length };
+  // Линки-фантомы по L1_LINK_RULES: значения = итог филиала из тех же отчётов.
+  for (const rule of L1_LINK_RULES) {
+    const totals = filialTotals.get(rule.filial);
+    if (!totals) {
+      l1Links.failed.push({ okrug: rule.okrug, error: `нет данных филиала «${rule.filial}»` });
+      continue;
+    }
+    const targets = linkRows.filter((link) => {
+      if (relationFirst(link?.tn_po)) return false; // с привязанным ПО — обычная логика
+      const okrug = relationFirst(link?.tn_okrug);
+      const name = String(okrug?.name || okrug?.source_name || "");
+      return canonName(name) === rule.okrug;
+    });
+    const nextOsn = toNumberString(totals.osn);
+    const nextOvb = toNumberString(totals.ovb);
+    for (const link of targets) {
+      if (!link?.documentId) continue;
+      if (
+        String(link.osn_resours ?? "").trim() === nextOsn &&
+        String(link.ovb ?? "").trim() === nextOvb
+      ) {
+        l1Links.unchanged.push({ okrug: rule.okrug, documentId: link.documentId });
+        continue;
+      }
+      try {
+        await axios.put(
+          `${baseUrl}/api/${LINKS_COLLECTION}/${link.documentId}`,
+          { data: { osn_resours: nextOsn, ovb: nextOvb } },
+          { headers: { Authorization: `Bearer ${jwt}` }, timeout: 30000 },
+        );
+        l1Links.updated.push({
+          okrug: rule.okrug,
+          filial: rule.filial,
+          documentId: link.documentId,
+          osn_resours: nextOsn,
+          ovb: nextOvb,
+          previous: { osn_resours: link.osn_resours, ovb: link.ovb },
+        });
+      } catch (error) {
+        l1Links.failed.push({
+          okrug: rule.okrug,
+          documentId: link.documentId,
+          error: error?.response?.data || error?.message,
+        });
+        log(`Strapi PUT ${LINKS_COLLECTION} (L1-линк ${rule.okrug}): ошибка`, error?.message);
+      }
+    }
+  }
+
+  return { updated, unchanged, withoutLinks, failed, l1Links, total: linkRows.length };
 };
 
 // --- Синхронизация (обе базы ЗУП → расчёт → Strapi) ---
@@ -764,13 +826,26 @@ const syncPoResourcesFrom1C = async ({ reason = "manual" } = {}) => {
     const { reports, baseResults } = await fetchAllReports();
     const { poWrites, skipped, folds } = computePoTotals(reports, { knownPoKeys });
     const writeResult = await writePoTotalsToStrapi(poWrites, tnPosIndex, jwt);
-    const linksResult = await writePoTotalsToLinks(poWrites, jwt, baseUrl);
+
+    // Итоги уровней 1 по филиалам (из тех же отчётов) — для линков-фантомов.
+    const filialTotals = new Map();
+    reports.flatMap(parseReportRows).forEach((row) => {
+      const filial = ORG_TO_STRAPI_FILIAL[row.orgKey];
+      if (!filial) return;
+      const current = filialTotals.get(filial) || { osn: 0, ovb: 0 };
+      current.osn += row.osn;
+      current.ovb += row.ovb;
+      filialTotals.set(filial, current);
+    });
+
+    const linksResult = await writePoTotalsToLinks(poWrites, jwt, baseUrl, filialTotals);
 
     lastPoResult = {
       ok:
         writeResult.failed.length === 0 &&
         writeResult.unmatched.length === 0 &&
-        linksResult.failed.length === 0,
+        linksResult.failed.length === 0 &&
+        linksResult.l1Links.failed.length === 0,
       reason,
       calculatedAt: new Date().toISOString(),
       ms: Date.now() - startedAt,
@@ -780,10 +855,11 @@ const syncPoResourcesFrom1C = async ({ reason = "manual" } = {}) => {
       skipped,
       strapi: writeResult,
       links: linksResult,
+      l1Links: linksResult.l1Links,
     };
 
     log(
-      `Готово: ПО-групп=${poWrites.length}, tn-pos обновлено=${writeResult.updated.length}, линков обновлено=${linksResult.updated.length}, линков без ПО=${linksResult.withoutLinks.length}, ошибок=${writeResult.failed.length + linksResult.failed.length}, fold=${folds.length}, skipped=${skipped.length}, ${lastPoResult.ms} мс`,
+      `Готово: ПО-групп=${poWrites.length}, tn-pos обновлено=${writeResult.updated.length}, линков обновлено=${linksResult.updated.length}, L1-линков обновлено=${linksResult.l1Links.updated.length}, линков без ПО=${linksResult.withoutLinks.length}, ошибок=${writeResult.failed.length + linksResult.failed.length + linksResult.l1Links.failed.length}, fold=${folds.length}, skipped=${skipped.length}, ${lastPoResult.ms} мс`,
     );
     return lastPoResult;
   })();
